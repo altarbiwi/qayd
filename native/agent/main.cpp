@@ -1,0 +1,481 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#include <objbase.h>
+#include <uiautomation.h>
+#include <tlhelp32.h>
+
+#include "../common/config_model.hpp"
+#include "../common/config_serializer.hpp"
+#include "../common/json_lite.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr wchar_t kConfigPath[] = L"C:\\ProgramData\\Qayd\\config.json";
+constexpr wchar_t kUninstallFlag[] = L"C:\\ProgramData\\Qayd\\uninstall_authorized.flag";
+constexpr wchar_t kUiExePath[] = L"C:\\Program Files\\Qayd\\QaydUI.exe";
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return "";
+    std::string out(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return L"";
+    std::wstring out(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+std::string ExtractDomainFromUrlLikeText(const std::string& text) {
+    std::string s = text;
+    auto posScheme = s.find("://");
+    if (posScheme != std::string::npos) {
+        s = s.substr(posScheme + 3);
+    }
+    auto posSlash = s.find_first_of("/?# :");
+    if (posSlash != std::string::npos) {
+        s = s.substr(0, posSlash);
+    }
+    // Check if looks like a domain
+    if (s.find('.') == std::string::npos || s.size() < 4) return "";
+    return qayd::model::NormalizeHost(s);
+}
+
+std::string GetProcessNameByPid(DWORD pid, std::wstring* outFullPath = nullptr) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return "";
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    std::string exeName;
+    if (QueryFullProcessImageNameW(h, 0, buf, &len)) {
+        fs::path p(buf);
+        if (outFullPath) *outFullPath = p.wstring();
+        exeName = WideToUtf8(p.filename().wstring());
+    }
+    CloseHandle(h);
+    return exeName;
+}
+
+void RecordAgentEvent(const std::string& reason, const std::string& detail) {
+    qayd::json::Object req;
+    req["cmd"] = "RECORD_EVENT";
+    req["source"] = "agent";
+    req["reason"] = reason;
+    req["detail"] = detail;
+    std::string line = qayd::json::Dump(qayd::json::Value(std::move(req)), 0) + "\n";
+    char respBuf[512]{};
+    DWORD bytesRead = 0;
+    CallNamedPipeW(L"\\\\.\\pipe\\QaydCore",
+                   line.data(), static_cast<DWORD>(line.size()),
+                   respBuf, sizeof(respBuf) - 1, &bytesRead, 500);
+}
+
+void ShowBlockOverlay(const std::string& reason, const std::string& detail, const qayd::model::ShieldConfig& cfg) {
+    RecordAgentEvent(reason, detail);
+
+    // Respect user's free UX preference: silent close without any block screen!
+    if (!cfg.showBlockScreen) {
+        return;
+    }
+
+    static auto lastOverlay = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto now = std::chrono::steady_clock::now();
+    if (now - lastOverlay < std::chrono::milliseconds(1500)) return;
+    lastOverlay = now;
+
+    fs::path uiPath(kUiExePath);
+    if (!fs::exists(uiPath)) {
+        wchar_t selfPath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+        uiPath = fs::path(selfPath).parent_path() / L"QaydUI.exe";
+    }
+    if (!fs::exists(uiPath)) return;
+
+    std::wstring args = L"\"" + uiPath.wstring() + L"\" --overlay --reason \"" +
+                        Utf8ToWide(reason) + L"\" --detail \"" + Utf8ToWide(detail) +
+                        L"\" --quote \"" + Utf8ToWide(cfg.motivationalMessage) + L"\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(uiPath.c_str(), args.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+}
+
+void CloseBrowserTabOrMinimizeWindow(HWND hwnd, bool isBrowser) {
+    if (!hwnd) return;
+    if (isBrowser) {
+        // Send Ctrl+W to close offending tab cleanly
+        SetForegroundWindow(hwnd);
+        INPUT inputs[4]{};
+        inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_CONTROL;
+        inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = 'W';
+        inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = 'W'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+        inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_CONTROL; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(4, inputs, sizeof(INPUT));
+    } else {
+        ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+bool IsKnownBrowserExe(const std::string& procLower) {
+    static const std::set<std::string> kAllBrowsers = {
+        "chrome.exe", "msedge.exe", "firefox.exe",
+        "opera.exe", "opera_gx.exe", "launcher.exe",
+        "brave.exe", "vivaldi.exe", "tor.exe",
+        "waterfox.exe", "librewolf.exe", "palemoon.exe",
+        "yandex.exe", "browser.exe", "ucbrowser.exe",
+        "maxthon.exe", "seamonkey.exe", "chromium.exe",
+        "whale.exe", "arc.exe", "zen.exe",
+        "duckduckgo.exe", "dragon.exe", "iron.exe",
+        "centbrowser.exe", "slimjet.exe", "falkon.exe",
+        "k-meleon.exe", "basilisk.exe", "floorp.exe"
+    };
+    return kAllBrowsers.count(procLower) > 0;
+}
+
+bool IsAllowedBrowser(const std::string& procLower, const qayd::model::ShieldConfig& cfg) {
+    for (const auto& b : cfg.allowedBrowsers) {
+        if (qayd::model::ToLowerAscii(b) == procLower) return true;
+    }
+    return false;
+}
+
+bool IsSystemEssentialProcess(const std::string& procLower) {
+    static const std::set<std::string> kEssentials = {
+        "explorer.exe", "shellexperiencehost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+        "lockapp.exe", "dwm.exe", "csrss.exe", "winlogon.exe", "taskhostw.exe",
+        "qaydui.exe", "qaydagent.exe", "qaydservice.exe", "qaydguard.exe",
+        "applicationframehost.exe", "systemsettings.exe", "textinputhost.exe", "ctfmon.exe"
+    };
+    return kEssentials.count(procLower) > 0;
+}
+
+bool IsFocusScheduleActive(const qayd::model::ShieldConfig& cfg, std::set<std::string>& outWhitelist) {
+    outWhitelist.clear();
+    if (!cfg.protectionEnabled) return false;
+
+    std::time_t t = std::time(nullptr);
+    std::tm localTm{};
+    localtime_s(&localTm, &t);
+    int wdayBit = 1 << localTm.tm_wday;
+    int nowMins = localTm.tm_hour * 60 + localTm.tm_min;
+
+    bool active = cfg.focusModeForceEnabled;
+    for (const auto& sched : cfg.focusSchedules) {
+        if (!sched.enabled) continue;
+        if ((sched.daysMask & wdayBit) == 0) continue;
+        bool inWindow = false;
+        if (sched.startMinutes <= sched.endMinutes) {
+            inWindow = (nowMins >= sched.startMinutes && nowMins < sched.endMinutes);
+        } else {
+            // Overnight window e.g. 22:30 -> 06:00
+            inWindow = (nowMins >= sched.startMinutes || nowMins < sched.endMinutes);
+        }
+        if (inWindow) {
+            active = true;
+            for (const auto& w : sched.whitelistedApps) {
+                outWhitelist.insert(qayd::model::ToLowerAscii(w));
+            }
+        }
+    }
+    return active;
+}
+
+bool QueryExtensionAliveViaPipe() {
+    const char req[] = "{\"cmd\":\"GET_STATUS\"}\n";
+    char respBuf[4096]{};
+    DWORD bytesRead = 0;
+    if (!CallNamedPipeW(L"\\\\.\\pipe\\QaydCore",
+                        const_cast<char*>(req), static_cast<DWORD>(sizeof(req) - 1),
+                        respBuf, sizeof(respBuf) - 1, &bytesRead, 1000)) {
+        return true; // Do not false-kill if service is temporarily restarting
+    }
+    std::string respStr(respBuf, bytesRead);
+    qayd::json::Value doc;
+    if (!qayd::json::Parse(respStr, doc) || !doc.IsObject()) return true;
+    return doc.Get("extensionAlive").AsBool(false);
+}
+
+void EnforceRunningProcesses(const qayd::model::ShieldConfig& cfg) {
+    if (!cfg.protectionEnabled) return;
+
+    std::set<std::string> focusWhitelist;
+    bool focusActive = IsFocusScheduleActive(cfg, focusWhitelist);
+
+    static uint64_t s_chromiumFirstSeenTick = 0;
+    bool anyEnforcedChromiumRunning = false;
+    bool extAlive = true;
+    if (cfg.enforceExtensionLock) {
+        extAlive = QueryExtensionAliveViaPipe();
+    }
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    DWORD mySession = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &mySession);
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            DWORD procSess = 0;
+            if (!ProcessIdToSessionId(pe.th32ProcessID, &procSess) || procSess != mySession) continue;
+
+            std::string procName = WideToUtf8(pe.szExeFile);
+            std::string procLower = qayd::model::ToLowerAscii(procName);
+            if (IsSystemEssentialProcess(procLower)) continue;
+
+            bool shouldTerminate = false;
+            std::string reason;
+            std::string detail = procName;
+
+            // 1. Unsupported Browser Check
+            if (cfg.blockUnsupportedBrowsers && IsKnownBrowserExe(procLower) && !IsAllowedBrowser(procLower, cfg)) {
+                shouldTerminate = true;
+                reason = "متصفح غير مدعوم (محظور)";
+            }
+
+            // 2. Custom Blocked Apps
+            if (!shouldTerminate) {
+                for (const auto& bApp : cfg.blockedApps) {
+                    if (qayd::model::ToLowerAscii(bApp) == procLower) {
+                        shouldTerminate = true;
+                        reason = "تطبيق محظور";
+                        break;
+                    }
+                }
+            }
+
+            // 3. Focus Mode Whitelist Enforcement (applies to apps with visible windows or known distracting apps)
+            if (!shouldTerminate && focusActive) {
+                // In Focus Mode, terminate browsers & blocked apps unless explicitly whitelisted
+                if (IsKnownBrowserExe(procLower) && focusWhitelist.count(procLower) == 0) {
+                    shouldTerminate = true;
+                    reason = "وضع التركيز (Focus Mode)";
+                }
+            }
+
+            // 4. Browser Extension Heartbeat Enforcement (Chrome & Edge)
+            if (!shouldTerminate && cfg.enforceExtensionLock &&
+                (procLower == "chrome.exe" || procLower == "msedge.exe")) {
+                anyEnforcedChromiumRunning = true;
+                if (s_chromiumFirstSeenTick == 0) {
+                    s_chromiumFirstSeenTick = GetTickCount64();
+                } else if (!extAlive && (GetTickCount64() - s_chromiumFirstSeenTick) > 45000ULL) {
+                    shouldTerminate = true;
+                    reason = "إضافة الحماية في المتصفح معطّلة أو محذوفة";
+                    detail = procName + " — أعد تفعيل إضافة قَيد أو تواصل مع شريك المساءلة";
+                }
+            }
+
+            if (shouldTerminate) {
+                HANDLE hKill = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+                if (hKill) {
+                    TerminateProcess(hKill, 1);
+                    CloseHandle(hKill);
+                    ShowBlockOverlay(reason, detail, cfg);
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    if (!anyEnforcedChromiumRunning) {
+        s_chromiumFirstSeenTick = 0;
+    }
+}
+
+// Extracts URL from browser UIA tree + focused/visible text from foreground window
+void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldConfig& cfg) {
+    if (!cfg.protectionEnabled || !uia) return;
+
+    HWND hwnd = GetForegroundWindow();
+    if (!hwnd) return;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return;
+
+    std::wstring fullExePath;
+    std::string procName = GetProcessNameByPid(pid, &fullExePath);
+    std::string procLower = qayd::model::ToLowerAscii(procName);
+    if (IsSystemEssentialProcess(procLower)) return;
+
+    // 1. Focus mode foreground window enforcement for all non-whitelisted user apps
+    std::set<std::string> focusWhitelist;
+    if (IsFocusScheduleActive(cfg, focusWhitelist)) {
+        if (focusWhitelist.count(procLower) == 0) {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            ShowBlockOverlay("وضع التركيز مفعّل (Focus Mode)", procName + " غير مسموح به حالياً", cfg);
+            return;
+        }
+    }
+
+    // 1b. Newly Installed / Unknown App Guard (active when blockNewApps == true and baseline approvedApps exists)
+    if (cfg.blockNewApps && !cfg.approvedApps.empty()) {
+        std::wstring pathLower = fullExePath;
+        for (wchar_t& c : pathLower) if (c >= L'A' && c <= L'Z') c += 32;
+        bool isWindowsCore = (pathLower.rfind(L"c:\\windows\\", 0) == 0);
+        bool isAllowed = isWindowsCore || IsAllowedBrowser(procLower, cfg);
+        if (!isAllowed) {
+            for (const auto& ap : cfg.approvedApps) {
+                if (qayd::model::ToLowerAscii(ap) == procLower) { isAllowed = true; break; }
+            }
+        }
+        if (!isAllowed) {
+            HANDLE hKill = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+            if (hKill) {
+                TerminateProcess(hKill, 1);
+                CloseHandle(hKill);
+            }
+            ShowBlockOverlay("تطبيق جديد غير معتمد", procName, cfg);
+            return;
+        }
+    }
+
+    // 2. Window Title check
+    wchar_t titleBuf[1024]{};
+    GetWindowTextW(hwnd, titleBuf, static_cast<int>(std::size(titleBuf)));
+    std::string titleUtf8 = WideToUtf8(titleBuf);
+
+    // 3. UIA tree inspection for Address Bar URL + Focused/Visible text
+    std::string detectedDomain;
+    std::string collectedText = titleUtf8;
+
+    IUIAutomationElement* rootElem = nullptr;
+    if (SUCCEEDED(uia->ElementFromHandle(hwnd, &rootElem)) && rootElem) {
+        // Inspect focused element first (great for search bars, messaging inputs like Telegram/Discord)
+        IUIAutomationElement* focusedElem = nullptr;
+        if (SUCCEEDED(uia->GetFocusedElement(&focusedElem)) && focusedElem) {
+            BSTR nameBstr = nullptr;
+            if (SUCCEEDED(focusedElem->get_CurrentName(&nameBstr)) && nameBstr) {
+                collectedText += "\n" + WideToUtf8(nameBstr);
+                SysFreeString(nameBstr);
+            }
+            IUIAutomationValuePattern* valPat = nullptr;
+            if (SUCCEEDED(focusedElem->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&valPat))) && valPat) {
+                BSTR valBstr = nullptr;
+                if (SUCCEEDED(valPat->get_CurrentValue(&valBstr)) && valBstr) {
+                    std::string valUtf8 = WideToUtf8(valBstr);
+                    collectedText += "\n" + valUtf8;
+                    if (detectedDomain.empty()) detectedDomain = ExtractDomainFromUrlLikeText(valUtf8);
+                    SysFreeString(valBstr);
+                }
+                valPat->Release();
+            }
+            focusedElem->Release();
+        }
+
+        // If browser, look for Edit controls (address bar) to extract current domain
+        bool isBrowser = IsKnownBrowserExe(procLower);
+        if (isBrowser) {
+            VARIANT varEdit;
+            VariantInit(&varEdit);
+            varEdit.vt = VT_I4;
+            varEdit.lVal = UIA_EditControlTypeId;
+            IUIAutomationCondition* cond = nullptr;
+            if (SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, varEdit, &cond)) && cond) {
+                IUIAutomationElementArray* edits = nullptr;
+                if (SUCCEEDED(rootElem->FindAll(TreeScope_Descendants, cond, &edits)) && edits) {
+                    int len = 0;
+                    edits->get_Length(&len);
+                    for (int i = 0; i < std::min(len, 6); ++i) {
+                        IUIAutomationElement* ed = nullptr;
+                        if (SUCCEEDED(edits->GetElement(i, &ed)) && ed) {
+                            IUIAutomationValuePattern* vp = nullptr;
+                            if (SUCCEEDED(ed->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&vp))) && vp) {
+                                BSTR vb = nullptr;
+                                if (SUCCEEDED(vp->get_CurrentValue(&vb)) && vb) {
+                                    std::string u = WideToUtf8(vb);
+                                    std::string dom = ExtractDomainFromUrlLikeText(u);
+                                    if (!dom.empty()) detectedDomain = dom;
+                                    collectedText += "\n" + u;
+                                    SysFreeString(vb);
+                                }
+                                vp->Release();
+                            }
+                            ed->Release();
+                        }
+                    }
+                    edits->Release();
+                }
+                cond->Release();
+            }
+        }
+        rootElem->Release();
+    }
+
+    // 4. Evaluate Blocked Domains (in case browser used cached page or non-standard URL)
+    if (!detectedDomain.empty()) {
+        for (const auto& bd : cfg.blockedDomains) {
+            if (qayd::model::HostMatchesPattern(detectedDomain, bd)) {
+                CloseBrowserTabOrMinimizeWindow(hwnd, IsKnownBrowserExe(procLower));
+                ShowBlockOverlay("موقع محظور", detectedDomain, cfg);
+                return;
+            }
+        }
+    }
+
+    // 5. Evaluate Scoped Keywords (respects Per-App and Per-Domain exceptions!)
+    std::string violation = qayd::model::FindKeywordViolation(
+        collectedText, procName, detectedDomain, cfg);
+    if (!violation.empty()) {
+        CloseBrowserTabOrMinimizeWindow(hwnd, IsKnownBrowserExe(procLower));
+        ShowBlockOverlay("كلمة مفتاحية محظورة", violation + " (" + procName + ")", cfg);
+    }
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    IUIAutomation* uia = nullptr;
+    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
+
+    qayd::model::ShieldConfig cfg;
+    auto lastReload = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+
+    while (true) {
+        if (fs::exists(kUninstallFlag)) {
+            break;
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        if (now - lastReload >= std::chrono::seconds(3)) {
+            qayd::config::LoadConfigFromFile(kConfigPath, cfg);
+            lastReload = now;
+        }
+
+        EnforceRunningProcesses(cfg);
+        InspectForegroundWindowUia(uia, cfg);
+
+        Sleep(350);
+    }
+
+    if (uia) uia->Release();
+    CoUninitialize();
+    return 0;
+}

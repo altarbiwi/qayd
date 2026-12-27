@@ -1,0 +1,343 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+
+#include "../common/acl_guard.hpp"
+#include "../common/config_model.hpp"
+#include "../common/config_serializer.hpp"
+#include "../common/json_lite.hpp"
+#include "../common/win_crypto.hpp"
+#include "accountability.hpp"
+#include "dns_proxy.hpp"
+#include "event_log.hpp"
+#include "local_http.hpp"
+#include "pipe_ipc.hpp"
+#include "smtp_mailer.hpp"
+#include "tamper_guard.hpp"
+
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr wchar_t kServiceName[] = L"QaydService";
+constexpr wchar_t kGuardServiceName[] = L"QaydGuard";
+constexpr wchar_t kDataDir[] = L"C:\\ProgramData\\Qayd";
+constexpr wchar_t kConfigPath[] = L"C:\\ProgramData\\Qayd\\config.json";
+constexpr wchar_t kAdultListPath[] = L"C:\\ProgramData\\Qayd\\adult_domains.txt";
+constexpr wchar_t kInstallDir[] = L"C:\\Program Files\\Qayd";
+constexpr wchar_t kUninstallFlag[] = L"C:\\ProgramData\\Qayd\\uninstall_authorized.flag";
+constexpr wchar_t kStatsPath[] = L"C:\\ProgramData\\Qayd\\stats.json";
+
+SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
+SERVICE_STATUS g_serviceStatus{};
+HANDLE g_stopEvent = nullptr;
+
+std::mutex g_cfgMu;
+qayd::model::ShieldConfig g_config;
+std::atomic<bool> g_uninstallAuthorized{ false };
+
+qayd::dns::DnsProxy g_dnsProxy;
+qayd::http::LocalRulesServer g_httpServer;
+qayd::accountability::AccountabilityManager g_accMgr;
+qayd::events::EventLog g_eventLog;
+std::atomic<uint64_t> g_lastTamperEmailTickMs{ 0 };
+
+void EnsureDataFiles() {
+    fs::create_directories(kDataDir);
+    if (!fs::exists(kAdultListPath)) {
+        std::ofstream ofs(kAdultListPath, std::ios::binary);
+        ofs << "# Qayd Built-in Adult & Circumvention Blocklist\n"
+            << "pornhub.com\nxvideos.com\nxnxx.com\nxhamster.com\nredtube.com\n"
+            << "youporn.com\nspankbang.com\nbrazzers.com\nonlyfans.com\n"
+            << "chaturbate.com\nlivejasmin.com\nstripchat.com\nbongacams.com\n"
+            << "rule34.xxx\nnhentai.net\ne-hentai.org\nhanimes.tv\n"
+            << "beeg.com\ntube8.com\nporn.com\nsex.com\n";
+    }
+
+    qayd::model::ShieldConfig loaded;
+    if (!qayd::config::LoadConfigFromFile(kConfigPath, loaded)) {
+        loaded = qayd::model::ShieldConfig{};
+    }
+    qayd::config::EnsureAccountabilityIdentity(loaded);
+    qayd::config::SaveConfigToFile(kConfigPath, loaded);
+
+    if (!fs::exists(kStatsPath)) {
+        uint64_t nowEp = qayd::accountability::AccountabilityManager::NowEpochSec();
+        std::ofstream stf(kStatsPath, std::ios::binary);
+        stf << "{\"installEpoch\":" << nowEp << ",\"blockedCount\":0}\n";
+    }
+
+    std::lock_guard lk(g_cfgMu);
+    g_config = loaded;
+}
+
+uint64_t ReadInstallEpoch() {
+    std::ifstream ifs(kStatsPath, std::ios::binary);
+    if (!ifs.is_open()) return qayd::accountability::AccountabilityManager::NowEpochSec();
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    qayd::json::Value doc;
+    if (qayd::json::Parse(oss.str(), doc) && doc.IsObject()) {
+        return static_cast<uint64_t>(doc.Get("installEpoch").AsInt(0));
+    }
+    return qayd::accountability::AccountabilityManager::NowEpochSec();
+}
+
+qayd::model::ShieldConfig GetConfigCopy() {
+    std::lock_guard lk(g_cfgMu);
+    return g_config;
+}
+
+void ApplyConfig(const qayd::model::ShieldConfig& newCfg, bool saveToDisk) {
+    {
+        std::lock_guard lk(g_cfgMu);
+        g_config = newCfg;
+    }
+    if (saveToDisk) {
+        qayd::config::SaveConfigToFile(kConfigPath, newCfg);
+    }
+    g_dnsProxy.UpdateConfig(newCfg, kAdultListPath);
+    g_httpServer.UpdateConfig(newCfg);
+
+    std::wstring extEntry;
+    // Read forced Chrome/Edge extension policy entry if present
+    fs::path extCrx = fs::path(kInstallDir) / L"extension" / L"extension_id.txt";
+    if (fs::exists(extCrx)) {
+        std::ifstream ifs(extCrx);
+        std::string line;
+        std::getline(ifs, line);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) {
+            extEntry.assign(line.begin(), line.end());
+        }
+    }
+
+    qayd::acl::EnforceBrowserPolicies(
+        newCfg.protectionEnabled && newCfg.blockDoH,
+        newCfg.protectionEnabled && (newCfg.enforceSafeSearch || newCfg.enforceYouTubeSafeSearch),
+        newCfg.protectionEnabled && newCfg.strictTamperLock,
+        newCfg.protectionEnabled && newCfg.enforceExtensionLock,
+        newCfg.protectionEnabled && newCfg.disableIncognito,
+        extEntry);
+}
+
+bool PrepareAuthorizedUninstall() {
+    g_uninstallAuthorized = true;
+    {
+        std::ofstream flag(kUninstallFlag, std::ios::trunc);
+        flag << "AUTHORIZED\n";
+    }
+    qayd::tamper::EnforceLocalDnsOnAdapters(false);
+    qayd::acl::UnlockServiceDacl(kServiceName);
+    qayd::acl::UnlockServiceDacl(kGuardServiceName);
+    qayd::acl::UnregisterSafeBootService(kServiceName);
+    qayd::acl::UnregisterSafeBootService(kGuardServiceName);
+    qayd::acl::UnlockNtfsPath(kDataDir);
+    qayd::acl::UnlockNtfsPath(kInstallDir);
+
+    if (g_stopEvent) SetEvent(g_stopEvent);
+    return true;
+}
+
+qayd::json::Object BuildStatus() {
+    auto cfg = GetConfigCopy();
+    qayd::json::Object st;
+    st["serviceRunning"] = true;
+    st["dnsProxyRunning"] = g_dnsProxy.IsRunning();
+    st["protectionEnabled"] = cfg.protectionEnabled;
+    st["strictTamperLock"] = cfg.strictTamperLock;
+    st["deviceId"] = cfg.accountability.deviceId;
+    st["accountabilityMode"] = cfg.accountability.mode;
+    st["partnerPinSet"] = !cfg.accountability.partnerPinHashHex.empty();
+    st["partnerEmailSet"] = !cfg.accountability.partnerEmail.empty();
+    st["partnerName"] = cfg.accountability.partnerName;
+    uint64_t nowEp = qayd::accountability::AccountabilityManager::NowEpochSec();
+    uint64_t instEp = ReadInstallEpoch();
+    st["streakDays"] = static_cast<int64_t>((nowEp >= instEp) ? ((nowEp - instEp) / 86400ULL) : 0ULL);
+    st["blockedCount"] = static_cast<int64_t>(g_dnsProxy.GetBlockedCount());
+    st["globalKeywordCount"] = static_cast<int64_t>(cfg.globalKeywords.size());
+    st["domainExceptionCount"] = static_cast<int64_t>(cfg.domainExceptions.size());
+    st["appExceptionCount"] = static_cast<int64_t>(cfg.appExceptions.size());
+    st["blockedDomainCount"] = static_cast<int64_t>(cfg.blockedDomains.size());
+    st["adultDomainCount"] = static_cast<int64_t>(g_dnsProxy.GetBlockedDomainCount());
+    st["recentEventCount"] = static_cast<int64_t>(g_eventLog.Count());
+    uint64_t hbAge = g_httpServer.GetLastHeartbeatAgeMs();
+    st["extensionAlive"] = (hbAge <= 45000ULL);
+    st["extensionHeartbeatAgeMs"] = (hbAge == UINT64_MAX) ? static_cast<int64_t>(-1) : static_cast<int64_t>(hbAge);
+    return st;
+}
+
+void ReportServiceState(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint = 0) {
+    if (!g_statusHandle) return;
+    g_serviceStatus.dwCurrentState = state;
+    g_serviceStatus.dwWin32ExitCode = exitCode;
+    g_serviceStatus.dwWaitHint = waitHint;
+    g_serviceStatus.dwControlsAccepted = g_uninstallAuthorized.load()
+                                             ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
+                                             : SERVICE_ACCEPT_SHUTDOWN;
+    SetServiceStatus(g_statusHandle, &g_serviceStatus);
+}
+
+DWORD WINAPI ServiceCtrlHandlerEx(DWORD ctrl, DWORD, LPVOID, LPVOID) {
+    switch (ctrl) {
+        case SERVICE_CONTROL_STOP:
+            if (!g_uninstallAuthorized.load()) {
+                return ERROR_ACCESS_DENIED;
+            }
+            ReportServiceState(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+            if (g_stopEvent) SetEvent(g_stopEvent);
+            return NO_ERROR;
+        case SERVICE_CONTROL_SHUTDOWN:
+            ReportServiceState(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+            if (g_stopEvent) SetEvent(g_stopEvent);
+            return NO_ERROR;
+        case SERVICE_CONTROL_INTERROGATE:
+            return NO_ERROR;
+        default:
+            return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+}
+
+void RunCoreLoop(bool isService) {
+    EnsureDataFiles();
+    g_accMgr.LoadPendingChallenges();
+    g_eventLog.Load();
+
+    g_dnsProxy.SetBlockedCallback([](const std::string& domain) {
+        g_eventLog.Record("dns", "موقع محظور", domain);
+    });
+    g_httpServer.SetEventCallback([](const std::string& source, const std::string& reason, const std::string& detail) {
+        g_eventLog.Record(source, reason, detail);
+    });
+
+    g_dnsProxy.Start();
+    g_httpServer.Start(48721);
+
+    ApplyConfig(GetConfigCopy(), false);
+
+    qayd::ipc::PipeServer pipeServer(
+        g_accMgr,
+        g_eventLog,
+        GetConfigCopy,
+        ApplyConfig,
+        BuildStatus,
+        PrepareAuthorizedUninstall,
+        []() -> size_t {
+            g_dnsProxy.UpdateConfig(GetConfigCopy(), kAdultListPath);
+            return g_dnsProxy.GetBlockedDomainCount();
+        });
+    pipeServer.Start();
+
+    if (isService) {
+        qayd::acl::ConfigureServiceRecovery(kServiceName);
+        qayd::acl::RegisterSafeBootService(kServiceName);
+        auto cfg = GetConfigCopy();
+        if (cfg.strictTamperLock && !g_uninstallAuthorized.load()) {
+            qayd::acl::HardenServiceDacl(kServiceName);
+            qayd::acl::LockNtfsPath(kDataDir, true);
+            if (fs::exists(kInstallDir)) {
+                qayd::acl::LockNtfsPath(kInstallDir, true);
+            }
+        }
+    }
+
+    DWORD tickCount = 0;
+    while (WaitForSingleObject(g_stopEvent, 1500) == WAIT_TIMEOUT) {
+        if (g_uninstallAuthorized.load()) break;
+
+        auto cfg = GetConfigCopy();
+        if (isService) {
+            if (cfg.strictTamperLock) {
+                bool killed = qayd::tamper::EnforceAntiTamperProcesses(true);
+                if (killed) {
+                    g_eventLog.Record("tamper", "محاولة إيقاف أو عبث بالخدمة", "تم إحباط الأمر تلقائياً");
+                    uint64_t nowTick = GetTickCount64();
+                    uint64_t prev = g_lastTamperEmailTickMs.load();
+                    if (cfg.notifyPartnerOnTamper && cfg.accountability.emailVerified &&
+                        (prev == 0 || nowTick - prev > 600000ULL)) {
+                        g_lastTamperEmailTickMs.store(nowTick);
+                        std::thread([cfg]() {
+                            qayd::smtp::EmailRequest mail;
+                            mail.smtpHost = cfg.accountability.smtpHost;
+                            mail.smtpPort = cfg.accountability.smtpPort;
+                            mail.username = cfg.accountability.smtpUsername;
+                            mail.password = qayd::crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
+                            mail.useTls = cfg.accountability.smtpUseTls;
+                            mail.fromEmail = cfg.accountability.smtpUsername;
+                            mail.toEmail = cfg.accountability.partnerEmail;
+                            mail.subjectUtf8 = "قَيد (Qayd) — تنبيه محاولة عبث بالحماية";
+                            mail.bodyUtf8 = "السلام عليكم،\n\nرصد برنامج قَيد محاولة لإيقاف الخدمة أو تعديل ملفات الحماية على الجهاز (" +
+                                            cfg.accountability.deviceId + ") وتم إحباطها تلقائياً.\n";
+                            qayd::smtp::SendEmail(mail);
+                        }).detach();
+                    }
+                }
+            }
+            if ((tickCount % 3) == 0) {
+                qayd::tamper::EnsureCompanionServiceRunning(kGuardServiceName);
+                if (cfg.protectionEnabled && g_dnsProxy.IsRunning()) {
+                    qayd::tamper::EnforceLocalDnsOnAdapters(true);
+                } else {
+                    qayd::tamper::EnforceLocalDnsOnAdapters(false);
+                }
+            }
+            if ((tickCount % 10) == 0) {
+                qayd::acl::RegisterSafeBootService(kServiceName);
+                if (cfg.strictTamperLock) {
+                    qayd::acl::HardenServiceDacl(kServiceName);
+                    qayd::acl::LockNtfsPath(kDataDir, true);
+                }
+            }
+        }
+        ++tickCount;
+    }
+
+    pipeServer.Stop();
+    g_httpServer.Stop();
+    g_dnsProxy.Stop();
+}
+
+void WINAPI ServiceMain(DWORD, LPWSTR*) {
+    g_statusHandle = RegisterServiceCtrlHandlerExW(kServiceName, ServiceCtrlHandlerEx, nullptr);
+    if (!g_statusHandle) return;
+
+    g_serviceStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_serviceStatus.dwServiceSpecificExitCode = 0;
+    ReportServiceState(SERVICE_START_PENDING, NO_ERROR, 3000);
+
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ReportServiceState(SERVICE_RUNNING);
+
+    RunCoreLoop(true);
+
+    if (g_stopEvent) CloseHandle(g_stopEvent);
+    ReportServiceState(SERVICE_STOPPED);
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t* argv[]) {
+    if (argc > 1 && wcscmp(argv[1], L"--console") == 0) {
+        g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        RunCoreLoop(false);
+        CloseHandle(g_stopEvent);
+        return 0;
+    }
+
+    SERVICE_TABLE_ENTRYW table[] = {
+        { const_cast<LPWSTR>(kServiceName), ServiceMain },
+        { nullptr, nullptr }
+    };
+    if (!StartServiceCtrlDispatcherW(table)) {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,238 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#include <tlhelp32.h>
+#include <winternl.h>
+
+#include "../common/acl_guard.hpp"
+#include "../common/config_model.hpp"
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace qayd::tamper {
+
+using NtQueryInformationProcessFn = NTSTATUS(NTAPI*)(
+    HANDLE ProcessHandle,
+    ULONG ProcessInformationClass,
+    PVOID ProcessInformation,
+    ULONG ProcessInformationLength,
+    PULONG ReturnLength);
+
+inline std::wstring GetProcessCommandLine(DWORD pid) {
+    static auto pNtQuery = reinterpret_cast<NtQueryInformationProcessFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+    if (!pNtQuery) return L"";
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return L"";
+
+    ULONG needed = 0;
+    constexpr ULONG ProcessCommandLineInformation = 60;
+    std::vector<uint8_t> buf(4096);
+    NTSTATUS st = pNtQuery(hProc, ProcessCommandLineInformation, buf.data(),
+                           static_cast<ULONG>(buf.size()), &needed);
+    if (st == static_cast<NTSTATUS>(0xC0000004L) && needed > buf.size() && needed < 65536) {
+        buf.resize(needed);
+        st = pNtQuery(hProc, ProcessCommandLineInformation, buf.data(),
+                      static_cast<ULONG>(buf.size()), &needed);
+    }
+    CloseHandle(hProc);
+    if (st != 0) return L"";
+
+    auto* ustr = reinterpret_cast<UNICODE_STRING*>(buf.data());
+    if (!ustr->Buffer || ustr->Length == 0) return L"";
+    return std::wstring(ustr->Buffer, ustr->Length / sizeof(wchar_t));
+}
+
+inline std::wstring ToLowerW(std::wstring s) {
+    for (wchar_t& c : s) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c + 32);
+    }
+    return s;
+}
+
+inline bool ContainsW(const std::wstring& hay, const wchar_t* needle) {
+    return hay.find(needle) != std::wstring::npos;
+}
+
+// Smart Anti-Tamper Process Monitor:
+// Does NOT block cmd/powershell generally; ONLY terminates commands explicitly targeting
+// Qayd services, protected paths, or policies/ACLs while strict lock is enabled.
+inline bool EnforceAntiTamperProcesses(bool strictLock) {
+    if (!strictLock) return false;
+    bool killedAny = false;
+    DWORD selfPid = GetCurrentProcessId();
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID <= 4 || pe.th32ProcessID == selfPid) continue;
+            std::wstring exe = ToLowerW(pe.szExeFile);
+
+            bool inspectCmdLine =
+                (exe == L"sc.exe" || exe == L"net.exe" || exe == L"net1.exe" ||
+                 exe == L"taskkill.exe" || exe == L"icacls.exe" || exe == L"takeown.exe" ||
+                 exe == L"reg.exe" || exe == L"powershell.exe" || exe == L"pwsh.exe" ||
+                 exe == L"cmd.exe" || exe == L"wmic.exe" || exe == L"bcdedit.exe" ||
+                 exe == L"wevtutil.exe");
+
+            if (inspectCmdLine) {
+                std::wstring cmd = ToLowerW(GetProcessCommandLine(pe.th32ProcessID));
+                if (cmd.empty()) continue;
+
+                bool targetsQayd =
+                    ContainsW(cmd, L"qayd") ||
+                    ContainsW(cmd, L"programdata\\qayd") ||
+                    ContainsW(cmd, L"program files\\qayd");
+
+                bool dangerousAction =
+                    ContainsW(cmd, L"stop") || ContainsW(cmd, L"delete") ||
+                    ContainsW(cmd, L"disable") || ContainsW(cmd, L"sdset") ||
+                    ContainsW(cmd, L"/f") || ContainsW(cmd, L"/im") ||
+                    ContainsW(cmd, L"takeown") || ContainsW(cmd, L"icacls") ||
+                    ContainsW(cmd, L"remove-item") || ContainsW(cmd, L"stop-service") ||
+                    ContainsW(cmd, L"set-service") || ContainsW(cmd, L"safeboot");
+
+                bool targetsPolicies =
+                    ContainsW(cmd, L"policies\\google\\chrome") ||
+                    ContainsW(cmd, L"policies\\microsoft\\edge") ||
+                    ContainsW(cmd, L"policies\\mozilla\\firefox") ||
+                    ContainsW(cmd, L"extensioninstallforcelist") ||
+                    ContainsW(cmd, L"dnsoverhttpsmode");
+
+                if ((targetsQayd && dangerousAction) ||
+                    (targetsPolicies && (ContainsW(cmd, L"delete") || ContainsW(cmd, L"remove")))) {
+                    HANDLE hKill = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+                    if (hKill) {
+                        TerminateProcess(hKill, 5);
+                        CloseHandle(hKill);
+                        killedAny = true;
+                    }
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return killedAny;
+}
+
+// Ensures the Windows Service Guard (QaydGuard) is running; if stopped, starts it.
+inline void EnsureCompanionServiceRunning(const wchar_t* serviceName) {
+    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hScm) return;
+    SC_HANDLE hSvc = OpenServiceW(hScm, serviceName, SERVICE_QUERY_STATUS | SERVICE_START);
+    if (hSvc) {
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD bytes = 0;
+        if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO,
+                                 reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytes)) {
+            if (ssp.dwCurrentState == SERVICE_STOPPED) {
+                StartServiceW(hSvc, 0, nullptr);
+            }
+        }
+        CloseServiceHandle(hSvc);
+    }
+    CloseServiceHandle(hScm);
+}
+
+// Sets active TCP/IP interfaces DNS to 127.0.0.1 so local DNS proxy filters all lookups.
+inline void EnforceLocalDnsOnAdapters(bool enable) {
+    HKEY hIfaces = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces",
+                      0, KEY_READ, &hIfaces) != ERROR_SUCCESS) {
+        return;
+    }
+
+    wchar_t subName[256];
+    DWORD idx = 0;
+    bool changed = false;
+    while (true) {
+        DWORD nameLen = 256;
+        LONG rc = RegEnumKeyExW(hIfaces, idx++, subName, &nameLen, nullptr, nullptr, nullptr, nullptr);
+        if (rc != ERROR_SUCCESS) break;
+
+        HKEY hSub = nullptr;
+        if (RegOpenKeyExW(hIfaces, subName, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hSub) == ERROR_SUCCESS) {
+            // Check if interface has an active IP or DHCP lease
+            wchar_t ipBuf[256]{};
+            DWORD ipSize = sizeof(ipBuf);
+            DWORD type = 0;
+            bool hasIp = (RegQueryValueExW(hSub, L"DhcpIPAddress", nullptr, &type,
+                                           reinterpret_cast<LPBYTE>(ipBuf), &ipSize) == ERROR_SUCCESS &&
+                          wcslen(ipBuf) > 3 && wcscmp(ipBuf, L"0.0.0.0") != 0);
+            if (!hasIp) {
+                ipSize = sizeof(ipBuf);
+                hasIp = (RegQueryValueExW(hSub, L"IPAddress", nullptr, &type,
+                                          reinterpret_cast<LPBYTE>(ipBuf), &ipSize) == ERROR_SUCCESS &&
+                         wcslen(ipBuf) > 3 && wcscmp(ipBuf, L"0.0.0.0") != 0);
+            }
+
+            if (hasIp) {
+                wchar_t curNs[256]{};
+                DWORD curSize = sizeof(curNs);
+                RegQueryValueExW(hSub, L"NameServer", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(curNs), &curSize);
+
+                if (enable) {
+                    if (wcscmp(curNs, L"127.0.0.1") != 0) {
+                        // Backup previous NameServer once before overriding
+                        wchar_t backupNs[256]{};
+                        DWORD bSize = sizeof(backupNs);
+                        if (RegQueryValueExW(hSub, L"QaydOrigNS", nullptr, &type,
+                                             reinterpret_cast<LPBYTE>(backupNs), &bSize) != ERROR_SUCCESS) {
+                            RegSetValueExW(hSub, L"QaydOrigNS", 0, REG_SZ,
+                                           reinterpret_cast<const BYTE*>(curNs),
+                                           static_cast<DWORD>((wcslen(curNs) + 1) * sizeof(wchar_t)));
+                        }
+                        const wchar_t* loop = L"127.0.0.1";
+                        RegSetValueExW(hSub, L"NameServer", 0, REG_SZ,
+                                       reinterpret_cast<const BYTE*>(loop),
+                                       static_cast<DWORD>((wcslen(loop) + 1) * sizeof(wchar_t)));
+                        changed = true;
+                    }
+                } else {
+                    wchar_t backupNs[256]{};
+                    DWORD bSize = sizeof(backupNs);
+                    if (RegQueryValueExW(hSub, L"QaydOrigNS", nullptr, &type,
+                                         reinterpret_cast<LPBYTE>(backupNs), &bSize) == ERROR_SUCCESS) {
+                        RegSetValueExW(hSub, L"NameServer", 0, REG_SZ,
+                                       reinterpret_cast<const BYTE*>(backupNs),
+                                       static_cast<DWORD>((wcslen(backupNs) + 1) * sizeof(wchar_t)));
+                        RegDeleteValueW(hSub, L"QaydOrigNS");
+                        changed = true;
+                    }
+                }
+            }
+            RegCloseKey(hSub);
+        }
+    }
+    RegCloseKey(hIfaces);
+
+    if (changed) {
+        // Notify DNS client & flush cache silently
+        STARTUPINFOW si{};
+        PROCESS_INFORMATION pi{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        wchar_t cmd[] = L"ipconfig.exe /flushdns";
+        if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+    }
+}
+
+} // namespace qayd::tamper

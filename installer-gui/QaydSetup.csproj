@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Qayd-Setup</AssemblyName>
+    <RootNamespace>QaydSetup</RootNamespace>
+    <Version>2.0.0</Version>
+    <Product>قَيد — Qayd</Product>
+    <Company>Qayd Open Source</Company>
+    <Description>مثبّت برنامج قَيد للحماية والتركيز على ويندوز</Description>
+    <ApplicationIcon>qayd.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <PublishSingleFile>true</PublishSingleFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="app-icon.png" />
+    <Resource Include="qayd.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="..\build\qayd_payload.zip" LogicalName="QaydPayload.zip" />
+  </ItemGroup>
+</Project>

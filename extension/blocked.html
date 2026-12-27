@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>وقفة هادئة — قَيد (Qayd)</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #eef4fb;
+      --card: rgba(255, 255, 255, 0.72);
+      --border: rgba(255, 255, 255, 0.92);
+      --accent: #0284c7;
+      --text: #0f172a;
+      --muted: #475569;
+    }
+    * { box-sizing: border-box; font-family: "Dubai", "Segoe UI Variable Display", "Segoe UI", Tahoma, sans-serif; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background:
+        radial-gradient(circle at 80% 10%, rgba(125, 211, 252, 0.65), transparent 45%),
+        radial-gradient(circle at 18% 85%, rgba(110, 231, 183, 0.55), transparent 45%),
+        radial-gradient(circle at 50% 45%, rgba(196, 181, 253, 0.45), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      padding: 24px;
+    }
+    .card {
+      width: min(540px, 100%);
+      background: var(--card);
+      backdrop-filter: blur(32px) saturate(200%);
+      border: 1.5px solid var(--border);
+      border-radius: 30px;
+      padding: 38px 34px;
+      box-shadow: 0 24px 60px rgba(37, 99, 235, 0.14), inset 0 1.5px 0 #fff;
+      text-align: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(16, 185, 129, 0.14);
+      color: #047857;
+      padding: 6px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0 0 10px; font-size: 26px; }
+    p { margin: 0 0 22px; color: var(--muted); line-height: 1.7; font-size: 15px; }
+    .meta {
+      background: rgba(255, 255, 255, 0.65);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      border-radius: 16px;
+      padding: 14px 18px;
+      text-align: right;
+      font-size: 14px;
+      color: #334155;
+      margin-bottom: 24px;
+      word-break: break-word;
+    }
+    button {
+      background: linear-gradient(135deg, #0ea5e9, #10b981);
+      color: white;
+      border: none;
+      border-radius: 999px;
+      padding: 12px 30px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 10px 26px rgba(14, 165, 233, 0.3);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <img src="logo-emerald.png" alt="قَيد" style="height:64px;margin:0 auto 14px;display:block;" />
+    <div class="badge">حماية قَيد (Qayd)</div>
+    <h1>وقفة قصيرة.. هذه الصفحة محجوبة</h1>
+    <p>منعك قَيد من فتح هذا المحتوى التزاماً بإعدادات الحماية والتركيز التي اخترتها.</p>
+    <div class="meta">
+      <div><strong>السبب:</strong> <span id="reasonText">—</span></div>
+      <div><strong>التفاصيل:</strong> <span id="detailText">—</span></div>
+    </div>
+    <button id="backBtn" type="button">العودة لصفحة آمنة</button>
+  </main>
+  <script src="blocked.js"></script>
+</body>
+</html>

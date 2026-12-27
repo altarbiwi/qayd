@@ -1,0 +1,748 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#include <sddl.h>
+
+#include "../common/acl_guard.hpp"
+#include "../common/config_model.hpp"
+#include "../common/config_serializer.hpp"
+#include "../common/json_lite.hpp"
+#include "../common/win_crypto.hpp"
+#include "accountability.hpp"
+#include "blocklist_updater.hpp"
+#include "event_log.hpp"
+#include "smtp_mailer.hpp"
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace qayd::ipc {
+
+class PipeServer {
+public:
+    using ConfigGetter = std::function<model::ShieldConfig()>;
+    using ConfigUpdater = std::function<void(const model::ShieldConfig&, bool saveToDisk)>;
+    using StatusGetter = std::function<json::Object()>;
+    using UninstallPreparer = std::function<bool()>;
+    using BlocklistReloader = std::function<size_t()>;
+
+    PipeServer(accountability::AccountabilityManager& acc,
+               events::EventLog& eventLog,
+               ConfigGetter getCfg,
+               ConfigUpdater updateCfg,
+               StatusGetter getStatus,
+               UninstallPreparer prepareUninstall,
+               BlocklistReloader reloadBlocklist)
+        : acc_(acc),
+          eventLog_(eventLog),
+          getCfg_(std::move(getCfg)),
+          updateCfg_(std::move(updateCfg)),
+          getStatus_(std::move(getStatus)),
+          prepareUninstall_(std::move(prepareUninstall)),
+          reloadBlocklist_(std::move(reloadBlocklist)) {}
+
+    ~PipeServer() { Stop(); }
+
+    bool Start() {
+        if (running_.exchange(true)) return true;
+        worker_ = std::thread(&PipeServer::ServerLoop, this);
+        return true;
+    }
+
+    void Stop() {
+        if (!running_.exchange(false)) return;
+        // Connect briefly to unblock ConnectNamedPipe
+        HANDLE hWake = CreateFileW(L"\\\\.\\pipe\\QaydCore", GENERIC_READ | GENERIC_WRITE,
+                                   0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hWake != INVALID_HANDLE_VALUE) CloseHandle(hWake);
+        if (worker_.joinable()) worker_.join();
+    }
+
+private:
+    accountability::AccountabilityManager& acc_;
+    events::EventLog& eventLog_;
+    ConfigGetter getCfg_;
+    ConfigUpdater updateCfg_;
+    StatusGetter getStatus_;
+    UninstallPreparer prepareUninstall_;
+    BlocklistReloader reloadBlocklist_;
+    std::atomic<bool> running_{ false };
+    std::thread worker_;
+    std::mutex verifiedMu_;
+    std::string lastVerifiedPartnerEmail_;
+    std::string lastVerifiedSmtpUser_;
+
+    static json::Value MaskConfigForUi(const model::ShieldConfig& cfg) {
+        model::ShieldConfig masked = cfg;
+        if (!masked.accountability.smtpPasswordEncB64.empty()) {
+            masked.accountability.smtpPasswordEncB64 = "__SET__";
+        }
+        if (!masked.accountability.partnerSecretEncB64.empty()) {
+            masked.accountability.partnerSecretEncB64 = "__LOCKED__";
+        }
+        if (!masked.accountability.partnerPinHashHex.empty()) {
+            masked.accountability.partnerPinHashHex = "__SET__";
+            masked.accountability.partnerPinSaltHex = "";
+        }
+        return config::SerializeConfig(masked);
+    }
+
+    static bool IsStrictAccountabilityConfigured(const model::ShieldConfig& curCfg) {
+        if (!curCfg.strictTamperLock || curCfg.accountability.mode == "none") return false;
+        if (curCfg.accountability.mode == "time_delay") return true;
+        if (curCfg.accountability.mode == "partner_pin") {
+            return !curCfg.accountability.partnerPinHashHex.empty();
+        }
+        // Only lock on Email mode AFTER at least one delivery test actually succeeded!
+        return !curCfg.accountability.partnerEmail.empty() && curCfg.accountability.emailVerified;
+    }
+
+    static bool IsOnlyTighteningChange(const model::ShieldConfig& oldCfg, const model::ShieldConfig& newCfg) {
+        auto isSuperset = [](const std::vector<std::string>& oldVec, const std::vector<std::string>& newVec) {
+            for (const auto& item : oldVec) {
+                if (std::find(newVec.begin(), newVec.end(), item) == newVec.end()) return false;
+            }
+            return true;
+        };
+        if (oldCfg.protectionEnabled && !newCfg.protectionEnabled) return false;
+        if (oldCfg.strictTamperLock && !newCfg.strictTamperLock) return false;
+        if (oldCfg.blockAdultSites && !newCfg.blockAdultSites) return false;
+        if (oldCfg.enforceSafeSearch && !newCfg.enforceSafeSearch) return false;
+        if (oldCfg.enforceYouTubeSafeSearch && !newCfg.enforceYouTubeSafeSearch) return false;
+        if (oldCfg.blockDoH && !newCfg.blockDoH) return false;
+        if (oldCfg.blockUnsupportedBrowsers && !newCfg.blockUnsupportedBrowsers) return false;
+        if (oldCfg.enforceExtensionLock && !newCfg.enforceExtensionLock) return false;
+        if (oldCfg.disableIncognito && !newCfg.disableIncognito) return false;
+        if (oldCfg.blockYouTubeShorts && !newCfg.blockYouTubeShorts) return false;
+        if (oldCfg.blockInstagramReels && !newCfg.blockInstagramReels) return false;
+        if (oldCfg.blockTikTok && !newCfg.blockTikTok) return false;
+        if (oldCfg.notifyPartnerOnTamper && !newCfg.notifyPartnerOnTamper) return false;
+        // NOTE: showBlockScreen & motivationalMessage are ALWAYS freely changeable without partner approval!
+        if (!isSuperset(oldCfg.blockedDomains, newCfg.blockedDomains)) return false;
+        if (!isSuperset(oldCfg.blockedApps, newCfg.blockedApps)) return false;
+        if (!isSuperset(oldCfg.globalKeywords, newCfg.globalKeywords)) return false;
+        // Adding an allowed browser loosens protection; removing one tightens!
+        if (!isSuperset(newCfg.allowedBrowsers, oldCfg.allowedBrowsers)) return false;
+        // Adding exceptions loosens protection; removing exceptions tightens!
+        if (newCfg.domainExceptions.size() > oldCfg.domainExceptions.size()) return false;
+        if (newCfg.appExceptions.size() > oldCfg.appExceptions.size()) return false;
+        if (oldCfg.accountability.mode != newCfg.accountability.mode ||
+            oldCfg.accountability.partnerEmail != newCfg.accountability.partnerEmail ||
+            oldCfg.accountability.timeDelayMinutes != newCfg.accountability.timeDelayMinutes) {
+            return false;
+        }
+        return true;
+    }
+
+    static bool SetBoolField(model::ShieldConfig& cfg, const std::string& field, bool val) {
+        if (field == "protectionEnabled") { cfg.protectionEnabled = val; return true; }
+        if (field == "strictTamperLock") { cfg.strictTamperLock = val; return true; }
+        if (field == "blockAdultSites") { cfg.blockAdultSites = val; return true; }
+        if (field == "enforceSafeSearch") { cfg.enforceSafeSearch = val; return true; }
+        if (field == "enforceYouTubeSafeSearch") { cfg.enforceYouTubeSafeSearch = val; return true; }
+        if (field == "blockDoH") { cfg.blockDoH = val; return true; }
+        if (field == "blockUnsupportedBrowsers") { cfg.blockUnsupportedBrowsers = val; return true; }
+        if (field == "enforceExtensionLock") { cfg.enforceExtensionLock = val; return true; }
+        if (field == "disableIncognito") { cfg.disableIncognito = val; return true; }
+        if (field == "focusModeForceEnabled") { cfg.focusModeForceEnabled = val; return true; }
+        if (field == "blockNewApps") { cfg.blockNewApps = val; return true; }
+        if (field == "blockYouTubeShorts") { cfg.blockYouTubeShorts = val; return true; }
+        if (field == "blockInstagramReels") { cfg.blockInstagramReels = val; return true; }
+        if (field == "blockTikTok") { cfg.blockTikTok = val; return true; }
+        if (field == "notifyPartnerOnTamper") { cfg.notifyPartnerOnTamper = val; return true; }
+        if (field == "showBlockScreen") { cfg.showBlockScreen = val; return true; }
+        return false;
+    }
+
+    static bool RemoveStringItem(std::vector<std::string>& vec, const std::string& val) {
+        auto it = std::find(vec.begin(), vec.end(), val);
+        if (it == vec.end()) return false;
+        vec.erase(it);
+        return true;
+    }
+
+    static bool ApplyTightenMutation(model::ShieldConfig& cfg,
+                                     const std::string& op,
+                                     const json::Value& payload,
+                                     std::string& outErr) {
+        if (op == "ADD_KEYWORD") {
+            std::string v = payload.Get("value").AsString();
+            if (v.empty()) { outErr = "Empty keyword"; return false; }
+            if (std::find(cfg.globalKeywords.begin(), cfg.globalKeywords.end(), v) == cfg.globalKeywords.end()) {
+                cfg.globalKeywords.push_back(v);
+            }
+            return true;
+        }
+        if (op == "ADD_DOMAIN") {
+            std::string v = payload.Get("value").AsString();
+            if (v.empty()) { outErr = "Empty domain"; return false; }
+            if (std::find(cfg.blockedDomains.begin(), cfg.blockedDomains.end(), v) == cfg.blockedDomains.end()) {
+                cfg.blockedDomains.push_back(v);
+            }
+            return true;
+        }
+        if (op == "ADD_APP") {
+            std::string v = payload.Get("value").AsString();
+            if (v.empty()) { outErr = "Empty app"; return false; }
+            if (std::find(cfg.blockedApps.begin(), cfg.blockedApps.end(), v) == cfg.blockedApps.end()) {
+                cfg.blockedApps.push_back(v);
+            }
+            return true;
+        }
+        if (op == "REMOVE_ALLOWED_BROWSER") {
+            RemoveStringItem(cfg.allowedBrowsers, payload.Get("value").AsString());
+            return true;
+        }
+        if (op == "REMOVE_DOMAIN_EXCEPTION") {
+            std::string d = payload.Get("domain").AsString();
+            cfg.domainExceptions.erase(
+                std::remove_if(cfg.domainExceptions.begin(), cfg.domainExceptions.end(),
+                               [&](const auto& ex) { return ex.domain == d; }),
+                cfg.domainExceptions.end());
+            return true;
+        }
+        if (op == "REMOVE_APP_EXCEPTION") {
+            std::string p = payload.Get("processName").AsString();
+            cfg.appExceptions.erase(
+                std::remove_if(cfg.appExceptions.begin(), cfg.appExceptions.end(),
+                               [&](const auto& ex) { return ex.processName == p; }),
+                cfg.appExceptions.end());
+            return true;
+        }
+        if (op == "SET_BOOL_TRUE") {
+            std::string field = payload.Get("field").AsString();
+            if (!SetBoolField(cfg, field, true)) { outErr = "Unknown setting field"; return false; }
+            return true;
+        }
+        if (op == "ADD_APPROVED_APPS") {
+            for (const auto& item : payload.Get("apps").AsArray()) {
+                if (item.IsString() && !item.AsString().empty()) {
+                    std::string lower = model::ToLowerAscii(item.AsString());
+                    if (std::find(cfg.approvedApps.begin(), cfg.approvedApps.end(), lower) == cfg.approvedApps.end()) {
+                        cfg.approvedApps.push_back(std::move(lower));
+                    }
+                }
+            }
+            return true;
+        }
+        if (op == "ADD_FOCUS") {
+            model::FocusSchedule f;
+            f.name = payload.Get("name").AsString("Focus");
+            f.enabled = true;
+            f.daysMask = static_cast<uint8_t>(payload.Get("daysMask").AsInt(127));
+            f.startMinutes = static_cast<int>(payload.Get("startMinutes").AsInt(22 * 60 + 30));
+            f.endMinutes = static_cast<int>(payload.Get("endMinutes").AsInt(6 * 60));
+            for (const auto& w : payload.Get("whitelistedApps").AsArray()) {
+                if (w.IsString() && !w.AsString().empty()) f.whitelistedApps.push_back(w.AsString());
+            }
+            cfg.focusSchedules.push_back(std::move(f));
+            return true;
+        }
+        if (op == "ENABLE_FOCUS") {
+            int idx = static_cast<int>(payload.Get("index").AsInt(-1));
+            if (idx < 0 || idx >= static_cast<int>(cfg.focusSchedules.size())) { outErr = "Invalid schedule"; return false; }
+            cfg.focusSchedules[idx].enabled = true;
+            return true;
+        }
+        outErr = "Unknown tighten op";
+        return false;
+    }
+
+    bool ApplyScopedLoosenMutation(model::ShieldConfig& cfg,
+                                   const std::string& actionType,
+                                   const json::Value& payload,
+                                   bool& outUninstall,
+                                   std::string& outErr) {
+        outUninstall = false;
+        if (actionType == "UNINSTALL") {
+            outUninstall = true;
+            return prepareUninstall_();
+        }
+        if (actionType == "DISABLE_SETTING") {
+            std::string field = payload.Get("field").AsString();
+            if (!SetBoolField(cfg, field, false)) { outErr = "Unknown setting field"; return false; }
+            return true;
+        }
+        if (actionType == "REMOVE_KEYWORD") {
+            RemoveStringItem(cfg.globalKeywords, payload.Get("value").AsString());
+            return true;
+        }
+        if (actionType == "REMOVE_DOMAIN") {
+            RemoveStringItem(cfg.blockedDomains, payload.Get("value").AsString());
+            return true;
+        }
+        if (actionType == "REMOVE_APP") {
+            RemoveStringItem(cfg.blockedApps, payload.Get("value").AsString());
+            return true;
+        }
+        if (actionType == "ADD_ALLOWED_BROWSER") {
+            std::string v = payload.Get("value").AsString();
+            if (v.empty()) { outErr = "Empty browser"; return false; }
+            if (std::find(cfg.allowedBrowsers.begin(), cfg.allowedBrowsers.end(), v) == cfg.allowedBrowsers.end()) {
+                cfg.allowedBrowsers.push_back(v);
+            }
+            return true;
+        }
+        if (actionType == "ADD_DOMAIN_EXCEPTION") {
+            model::DomainKeywordException ex;
+            ex.domain = payload.Get("domain").AsString();
+            if (ex.domain.empty()) { outErr = "Empty domain"; return false; }
+            ex.mode = (payload.Get("mode").AsString() == "exempt_all_keywords")
+                          ? model::ExceptionMode::ExemptAllKeywords
+                          : model::ExceptionMode::ExemptSpecificKeywords;
+            for (const auto& kw : payload.Get("keywords").AsArray()) {
+                if (kw.IsString() && !kw.AsString().empty()) ex.keywords.push_back(kw.AsString());
+            }
+            cfg.domainExceptions.push_back(std::move(ex));
+            return true;
+        }
+        if (actionType == "ADD_APP_EXCEPTION") {
+            model::AppKeywordException ex;
+            ex.processName = payload.Get("processName").AsString();
+            if (ex.processName.empty()) { outErr = "Empty process name"; return false; }
+            ex.mode = (payload.Get("mode").AsString() == "exempt_all_keywords")
+                          ? model::ExceptionMode::ExemptAllKeywords
+                          : model::ExceptionMode::ExemptSpecificKeywords;
+            for (const auto& kw : payload.Get("keywords").AsArray()) {
+                if (kw.IsString() && !kw.AsString().empty()) ex.keywords.push_back(kw.AsString());
+            }
+            cfg.appExceptions.push_back(std::move(ex));
+            return true;
+        }
+        if (actionType == "DISABLE_FOCUS") {
+            int idx = static_cast<int>(payload.Get("index").AsInt(-1));
+            if (idx < 0 || idx >= static_cast<int>(cfg.focusSchedules.size())) { outErr = "Invalid schedule"; return false; }
+            cfg.focusSchedules[idx].enabled = false;
+            return true;
+        }
+        if (actionType == "REMOVE_FOCUS") {
+            int idx = static_cast<int>(payload.Get("index").AsInt(-1));
+            if (idx < 0 || idx >= static_cast<int>(cfg.focusSchedules.size())) { outErr = "Invalid schedule"; return false; }
+            cfg.focusSchedules.erase(cfg.focusSchedules.begin() + idx);
+            return true;
+        }
+        if (actionType == "CHANGE_ACCOUNTABILITY") {
+            std::string newMode = payload.Get("mode").AsString(cfg.accountability.mode);
+            cfg.accountability.mode = newMode;
+            if (payload.Get("partnerName").IsString()) cfg.accountability.partnerName = payload.Get("partnerName").AsString();
+            if (payload.Get("timeDelayMinutes").IsInt()) cfg.accountability.timeDelayMinutes = static_cast<int>(payload.Get("timeDelayMinutes").AsInt(1440));
+            if (newMode == "email" || newMode == "email_and_delay") {
+                std::string pEmail = payload.Get("partnerEmail").AsString();
+                std::string sUser = payload.Get("smtpUsername").AsString();
+                std::string sHost = payload.Get("smtpHost").AsString("smtp.gmail.com");
+                int sPort = static_cast<int>(payload.Get("smtpPort").AsInt(587));
+                std::string sPass = payload.Get("smtpPasswordPlain").AsString();
+                bool same = (pEmail == cfg.accountability.partnerEmail &&
+                             sUser == cfg.accountability.smtpUsername &&
+                             sHost == cfg.accountability.smtpHost &&
+                             sPort == cfg.accountability.smtpPort &&
+                             sPass.empty());
+                if (!pEmail.empty()) cfg.accountability.partnerEmail = pEmail;
+                if (!sUser.empty()) cfg.accountability.smtpUsername = sUser;
+                cfg.accountability.smtpHost = sHost;
+                cfg.accountability.smtpPort = static_cast<uint16_t>(sPort);
+                if (!sPass.empty()) cfg.accountability.smtpPasswordEncB64 = crypto::DpapiProtectString(sPass);
+                if (!same) cfg.accountability.emailVerified = false;
+            }
+            std::string newPin = payload.Get("partnerPinPlain").AsString();
+            if (!newPin.empty()) {
+                std::string saltHex = crypto::ToHex(crypto::RandomBytes(16));
+                cfg.accountability.partnerPinSaltHex = saltHex;
+                cfg.accountability.partnerPinHashHex = accountability::AccountabilityManager::HashPartnerPin(saltHex, newPin);
+            }
+            return true;
+        }
+        outErr = "Unknown action type";
+        return false;
+    }
+
+    std::string ProcessRequest(const std::string& reqStr) {
+        json::Value req;
+        if (!json::Parse(reqStr, req) || !req.IsObject()) {
+            return "{\"ok\":false,\"error\":\"Invalid JSON request\"}";
+        }
+        std::string cmd = req.Get("cmd").AsString();
+        std::string token = req.Get("sessionToken").AsString();
+
+        if (cmd == "GET_STATUS") {
+            json::Object resp = getStatus_();
+            resp["ok"] = true;
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "GET_CONFIG") {
+            auto cfg = getCfg_();
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "REQUEST_UNLOCK") {
+            auto cfg = getCfg_();
+            std::string action = req.Get("action").AsString("UNLOCK_SETTINGS");
+            std::string detail = req.Get("detail").AsString();
+            auto res = acc_.CreateChallenge(cfg, action, detail);
+            json::Object resp;
+            resp["ok"] = res.ok;
+            resp["requestId"] = res.requestId;
+            resp["delaySeconds"] = static_cast<int64_t>(res.readyDelaySeconds);
+            resp["message"] = res.message;
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "VERIFY_UNLOCK") {
+            auto cfg = getCfg_();
+            std::string requestId = req.Get("requestId").AsString();
+            std::string code = req.Get("code").AsString();
+            std::string outSess, outErr;
+            bool ok = acc_.VerifyChallengeAndIssueSession(cfg.accountability, requestId, code, outSess, outErr);
+            json::Object resp;
+            resp["ok"] = ok;
+            if (ok) resp["sessionToken"] = outSess;
+            else resp["error"] = outErr;
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "GET_PENDING") {
+            json::Object resp;
+            resp["ok"] = true;
+            resp["pending"] = json::Value(acc_.GetPendingList());
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        // Always free UX preferences — NO partner approval required in either direction!
+        if (cmd == "SET_UX_PREF") {
+            auto cfg = getCfg_();
+            if (req.Get("showBlockScreen").IsBool()) {
+                cfg.showBlockScreen = req.Get("showBlockScreen").AsBool(true);
+            }
+            if (req.Get("motivationalMessage").IsString()) {
+                cfg.motivationalMessage = req.Get("motivationalMessage").AsString();
+            }
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "GET_EVENTS") {
+            json::Object resp;
+            resp["ok"] = true;
+            resp["events"] = json::Value(eventLog_.GetRecentJson(60));
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "RECORD_EVENT") {
+            eventLog_.Record(req.Get("source").AsString("agent"),
+                             req.Get("reason").AsString("blocked"),
+                             req.Get("detail").AsString());
+            return "{\"ok\":true}";
+        }
+
+        if (cmd == "UPDATE_BLOCKLIST") {
+            auto res = blocklist::UpdateAdultBlocklist(L"C:\\ProgramData\\Qayd\\adult_domains.txt");
+            if (res.ok && reloadBlocklist_) {
+                reloadBlocklist_();
+            }
+            json::Object resp;
+            resp["ok"] = res.ok;
+            resp["domainCount"] = static_cast<int64_t>(res.domainCount);
+            resp["error"] = res.error;
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "CANCEL_UNLOCK") {
+            acc_.CancelAllPending();
+            return "{\"ok\":true}";
+        }
+
+        if (cmd == "CANCEL_ACTION") {
+            std::string reqId = req.Get("requestId").AsString();
+            acc_.CancelChallenge(reqId);
+            return "{\"ok\":true}";
+        }
+
+        // Instant tightening mutations — NEVER require partner approval!
+        if (cmd == "TIGHTEN_ACTION") {
+            auto cfg = getCfg_();
+            std::string op = req.Get("op").AsString();
+            const auto& payload = req.Get("payload");
+            std::string err;
+            if (!ApplyTightenMutation(cfg, op, payload, err)) {
+                json::Object resp;
+                resp["ok"] = false;
+                resp["error"] = err;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        // Per-action single-purpose approval request (BlockerHero-style!)
+        if (cmd == "REQUEST_ACTION") {
+            auto cfg = getCfg_();
+            std::string actionType = req.Get("actionType").AsString();
+            std::string label = req.Get("label").AsString(actionType);
+            const auto& payload = req.Get("payload");
+
+            if (!IsStrictAccountabilityConfigured(cfg)) {
+                bool isUninstall = false;
+                std::string err;
+                if (!ApplyScopedLoosenMutation(cfg, actionType, payload, isUninstall, err)) {
+                    json::Object resp;
+                    resp["ok"] = false;
+                    resp["error"] = err;
+                    return json::Dump(json::Value(std::move(resp)), 0);
+                }
+                if (!isUninstall) updateCfg_(cfg, true);
+                json::Object resp;
+                resp["ok"] = true;
+                resp["appliedImmediately"] = true;
+                resp["uninstallAuthorized"] = isUninstall;
+                resp["config"] = MaskConfigForUi(cfg);
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+
+            std::string targetJson = payload.IsNull() ? "{}" : json::Dump(payload, 0);
+            auto res = acc_.CreateChallenge(cfg, actionType, label, targetJson);
+            json::Object resp;
+            resp["ok"] = res.ok;
+            resp["appliedImmediately"] = false;
+            resp["requestId"] = res.requestId;
+            resp["delaySeconds"] = static_cast<int64_t>(res.readyDelaySeconds);
+            resp["message"] = res.message;
+            resp["label"] = label;
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        // Verifies code bound to ONE specific Request ID and applies ONLY that single action!
+        if (cmd == "CONFIRM_ACTION") {
+            auto cfg = getCfg_();
+            std::string reqId = req.Get("requestId").AsString();
+            std::string code = req.Get("code").AsString();
+            accountability::PendingChallenge ch;
+            std::string err;
+            if (!acc_.VerifyAndConsumeChallenge(cfg.accountability, reqId, code, ch, err)) {
+                json::Object resp;
+                resp["ok"] = false;
+                resp["error"] = err;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+
+            json::Value payload;
+            if (!ch.targetJson.empty()) json::Parse(ch.targetJson, payload);
+            bool isUninstall = false;
+            if (!ApplyScopedLoosenMutation(cfg, ch.action, payload, isUninstall, err)) {
+                json::Object resp;
+                resp["ok"] = false;
+                resp["error"] = err;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            if (!isUninstall) updateCfg_(cfg, true);
+
+            json::Object resp;
+            resp["ok"] = true;
+            resp["label"] = ch.detail;
+            resp["uninstallAuthorized"] = isUninstall;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "TEST_EMAIL") {
+            auto cfg = getCfg_();
+            std::string host = req.Get("smtpHost").AsString(cfg.accountability.smtpHost);
+            uint16_t port = static_cast<uint16_t>(req.Get("smtpPort").AsInt(cfg.accountability.smtpPort));
+            std::string user = req.Get("smtpUsername").AsString(cfg.accountability.smtpUsername);
+            std::string pass = req.Get("smtpPasswordPlain").AsString();
+            if (pass.empty() && !cfg.accountability.smtpPasswordEncB64.empty()) {
+                pass = crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
+            }
+            std::string partner = req.Get("partnerEmail").AsString(cfg.accountability.partnerEmail);
+            bool useTls = req.Get("smtpUseTls").IsBool() ? req.Get("smtpUseTls").AsBool(true) : cfg.accountability.smtpUseTls;
+
+            smtp::EmailRequest mail;
+            mail.smtpHost = host;
+            mail.smtpPort = port;
+            mail.username = user;
+            mail.password = pass;
+            mail.useTls = useTls;
+            mail.fromEmail = user;
+            mail.toEmail = partner;
+            mail.subjectUtf8 = "Qayd (قَيد) — رسالة اختبار ربط البريد الإلكتروني";
+            mail.bodyUtf8 = "تم اختبار إعدادات البريد الإلكتروني لشريك المساءلة بنجاح.\nمعرّف الجهاز: " + cfg.accountability.deviceId;
+
+            auto sendRes = smtp::SendEmail(mail);
+            if (sendRes.success) {
+                {
+                    std::lock_guard lk(verifiedMu_);
+                    lastVerifiedPartnerEmail_ = partner;
+                    lastVerifiedSmtpUser_ = user;
+                }
+                if (cfg.accountability.partnerEmail == partner &&
+                    cfg.accountability.smtpUsername == user &&
+                    !cfg.accountability.emailVerified) {
+                    cfg.accountability.emailVerified = true;
+                    updateCfg_(cfg, true);
+                }
+            }
+            json::Object resp;
+            resp["ok"] = sendRes.success;
+            resp["error"] = sendRes.error;
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "UPDATE_CONFIG") {
+            auto curCfg = getCfg_();
+            const auto& cfgObj = req.Get("config");
+            if (!cfgObj.IsObject()) {
+                return "{\"ok\":false,\"error\":\"Missing config object\"}";
+            }
+
+            model::ShieldConfig newCfg = curCfg;
+            std::string serializedNew = json::Dump(cfgObj, 0);
+            if (!config::DeserializeConfig(serializedNew, newCfg)) {
+                return "{\"ok\":false,\"error\":\"Failed to parse new config\"}";
+            }
+
+            // Preserve protected DPAPI secrets & Partner PIN hash unless explicitly replaced
+            newCfg.accountability.deviceId = curCfg.accountability.deviceId;
+            newCfg.accountability.partnerSecretEncB64 = curCfg.accountability.partnerSecretEncB64;
+            newCfg.accountability.partnerPinSaltHex = curCfg.accountability.partnerPinSaltHex;
+            newCfg.accountability.partnerPinHashHex = curCfg.accountability.partnerPinHashHex;
+
+            std::string newSmtpPassPlain = req.Get("smtpPasswordPlain").AsString();
+            if (!newSmtpPassPlain.empty()) {
+                newCfg.accountability.smtpPasswordEncB64 = crypto::DpapiProtectString(newSmtpPassPlain);
+            } else {
+                newCfg.accountability.smtpPasswordEncB64 = curCfg.accountability.smtpPasswordEncB64;
+            }
+
+            std::string newPinPlain = req.Get("partnerPinPlain").AsString();
+            bool changingPin = !newPinPlain.empty();
+
+            // Determine emailVerified: preserve if email details unchanged, or mark true if recently verified by TEST_EMAIL
+            bool sameEmailEndpoint =
+                (curCfg.accountability.partnerEmail == newCfg.accountability.partnerEmail &&
+                 curCfg.accountability.smtpUsername == newCfg.accountability.smtpUsername &&
+                 curCfg.accountability.smtpHost == newCfg.accountability.smtpHost &&
+                 curCfg.accountability.smtpPort == newCfg.accountability.smtpPort &&
+                 newSmtpPassPlain.empty());
+            bool matchedRecentTest = false;
+            {
+                std::lock_guard lk(verifiedMu_);
+                matchedRecentTest = (!lastVerifiedPartnerEmail_.empty() &&
+                                     lastVerifiedPartnerEmail_ == newCfg.accountability.partnerEmail &&
+                                     lastVerifiedSmtpUser_ == newCfg.accountability.smtpUsername);
+            }
+            newCfg.accountability.emailVerified = sameEmailEndpoint
+                                                      ? (curCfg.accountability.emailVerified || matchedRecentTest)
+                                                      : matchedRecentTest;
+
+            // Enforce Accountability verification if relaxing protection, changing exceptions, or rotating PIN
+            bool strictConfigured = IsStrictAccountabilityConfigured(curCfg);
+            if (strictConfigured && (changingPin || !IsOnlyTighteningChange(curCfg, newCfg))) {
+                if (!acc_.ValidateSession(token, "UNLOCK_SETTINGS")) {
+                    return "{\"ok\":false,\"error\":\"Accountability unlock session required\"}";
+                }
+            }
+
+            if (changingPin) {
+                std::string saltHex = crypto::ToHex(crypto::RandomBytes(16));
+                newCfg.accountability.partnerPinSaltHex = saltHex;
+                newCfg.accountability.partnerPinHashHex = accountability::AccountabilityManager::HashPartnerPin(saltHex, newPinPlain);
+            }
+
+            updateCfg_(newCfg, true);
+            return "{\"ok\":true}";
+        }
+
+        if (cmd == "PREPARE_UNINSTALL") {
+            auto curCfg = getCfg_();
+            bool strictConfigured = IsStrictAccountabilityConfigured(curCfg);
+            if (strictConfigured && !acc_.ValidateSession(token, "UNINSTALL")) {
+                return "{\"ok\":false,\"error\":\"Accountability partner approval required for uninstall\"}";
+            }
+            bool ok = prepareUninstall_();
+            return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Uninstall preparation failed\"}";
+        }
+
+        return "{\"ok\":false,\"error\":\"Unknown command\"}";
+    }
+
+    void HandlePipeClient(HANDLE hPipe) {
+        std::string req;
+        char buf[8192];
+        DWORD bytesRead = 0;
+        while (ReadFile(hPipe, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+            req.append(buf, bytesRead);
+            if (req.find('\n') != std::string::npos || bytesRead < sizeof(buf)) break;
+        }
+        while (!req.empty() && (req.back() == '\n' || req.back() == '\r')) req.pop_back();
+
+        std::string resp = ProcessRequest(req) + "\n";
+        DWORD bytesWritten = 0;
+        WriteFile(hPipe, resp.data(), static_cast<DWORD>(resp.size()), &bytesWritten, nullptr);
+        FlushFileBuffers(hPipe);
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+    }
+
+    void ServerLoop() {
+        // Allow SYSTEM + Administrators + Authenticated Users to connect to pipe
+        // (authorization for mutations is enforced inside ProcessRequest via Accountability sessions)
+        PSECURITY_DESCRIPTOR pSd = nullptr;
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;AU)",
+            SDDL_REVISION_1, &pSd, nullptr);
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = pSd;
+        sa.bInheritHandle = FALSE;
+
+        while (running_) {
+            HANDLE hPipe = CreateNamedPipeW(
+                L"\\\\.\\pipe\\QaydCore",
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                pSd ? &sa : nullptr);
+
+            if (hPipe == INVALID_HANDLE_VALUE) {
+                Sleep(250);
+                continue;
+            }
+
+            BOOL connected = ConnectNamedPipe(hPipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+            if (!running_) {
+                CloseHandle(hPipe);
+                break;
+            }
+            if (connected) {
+                std::thread(&PipeServer::HandlePipeClient, this, hPipe).detach();
+            } else {
+                CloseHandle(hPipe);
+            }
+        }
+
+        if (pSd) LocalFree(pSd);
+    }
+};
+
+} // namespace qayd::ipc

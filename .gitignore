@@ -1,0 +1,30 @@
+# Build outputs
+build/
+dist/
+ui/bin/
+ui/obj/
+installer-gui/bin/
+installer-gui/obj/
+*.exe
+*.dll
+*.pdb
+
+# Sensitive / local runtime configs
+config.json
+pending_unlock.json
+stats.json
+events.json
+*.pem
+*.crx
+*.key
+*.log
+uninstall_authorized.flag
+
+# IDE & OS
+.vs/
+.vscode/
+Thumbs.db
+.DS_Store
+
+# External third-party reference binaries (never commit)
+*.apk
