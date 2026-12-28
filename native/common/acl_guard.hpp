@@ -147,6 +147,43 @@ inline void UnregisterSafeBootService(const wchar_t* serviceName) {
     }
 }
 
+// Locks HKLM\SYSTEM\CurrentControlSet\Services\<name> so Administrators cannot set Start=4 or alter ImagePath.
+inline bool HardenServiceRegistryKey(const wchar_t* serviceName) {
+    EnablePrivilege(L"SeTakeOwnershipPrivilege");
+    std::wstring keyPath = std::wstring(L"MACHINE\\SYSTEM\\CurrentControlSet\\Services\\") + serviceName;
+    const wchar_t* sddl = L"O:SYD:P(A;OICI;KA;;;SY)(A;OICI;KR;;;BA)(A;OICI;KR;;;IU)";
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &pSd, nullptr)) return false;
+    PSID ownerSid = nullptr; BOOL def1 = FALSE; PACL dacl = nullptr; BOOL present = FALSE; BOOL def2 = FALSE;
+    GetSecurityDescriptorOwner(pSd, &ownerSid, &def1);
+    GetSecurityDescriptorDacl(pSd, &present, &dacl, &def2);
+    DWORD rc = SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(keyPath.c_str()),
+        SE_REGISTRY_KEY,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        ownerSid, nullptr, dacl, nullptr);
+    LocalFree(pSd);
+    return rc == ERROR_SUCCESS;
+}
+
+inline bool UnlockServiceRegistryKey(const wchar_t* serviceName) {
+    EnablePrivilege(L"SeTakeOwnershipPrivilege");
+    std::wstring keyPath = std::wstring(L"MACHINE\\SYSTEM\\CurrentControlSet\\Services\\") + serviceName;
+    const wchar_t* sddl = L"O:BAD:P(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KR;;;IU)";
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &pSd, nullptr)) return false;
+    PSID ownerSid = nullptr; BOOL def1 = FALSE; PACL dacl = nullptr; BOOL present = FALSE; BOOL def2 = FALSE;
+    GetSecurityDescriptorOwner(pSd, &ownerSid, &def1);
+    GetSecurityDescriptorDacl(pSd, &present, &dacl, &def2);
+    DWORD rc = SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(keyPath.c_str()),
+        SE_REGISTRY_KEY,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        ownerSid, nullptr, dacl, nullptr);
+    LocalFree(pSd);
+    return rc == ERROR_SUCCESS;
+}
+
 // Locks an NTFS file or directory so only SYSTEM has full control; Administrators get Read & Execute only.
 inline bool LockNtfsPath(const wchar_t* path, bool allowUsersRead = true) {
     EnablePrivilege(L"SeTakeOwnershipPrivilege");
@@ -283,27 +320,12 @@ inline void EnforceBrowserPolicies(bool blockDoH, bool enforceSafeSearch, bool d
             DeletePolicyValue(k, L"InPrivateModeAvailability");
         }
 
+        // NOTE: Do NOT block chrome://extensions via URLBlocklist — blocking it deadlocks
+        // users who try to re-add the Qayd extension! Enforcement relies on QaydAgent's
+        // authenticated heartbeat watchdog closing the browser within 12s if removed.
         std::wstring blocklistKey = std::wstring(k) + L"\\URLBlocklist";
-        if (lockExtensionUi) {
-            SetPolicyString(blocklistKey.c_str(), L"1", L"chrome://extensions");
-            SetPolicyString(blocklistKey.c_str(), L"2", L"chrome://extensions/*");
-            SetPolicyString(blocklistKey.c_str(), L"3", L"chrome://extensions*");
-            SetPolicyString(blocklistKey.c_str(), L"4", L"chrome://settings/extensions");
-            SetPolicyString(blocklistKey.c_str(), L"5", L"chrome://settings/extensions*");
-            SetPolicyString(blocklistKey.c_str(), L"6", L"edge://extensions");
-            SetPolicyString(blocklistKey.c_str(), L"7", L"edge://extensions/*");
-            SetPolicyString(blocklistKey.c_str(), L"8", L"edge://extensions*");
-            SetPolicyString(blocklistKey.c_str(), L"9", L"chrome://policy");
-            SetPolicyString(blocklistKey.c_str(), L"10", L"edge://policy");
-            SetPolicyString(blocklistKey.c_str(), L"11", L"brave://extensions");
-            SetPolicyString(blocklistKey.c_str(), L"12", L"brave://extensions*");
-            SetPolicyString(blocklistKey.c_str(), L"13", L"vivaldi://extensions");
-            SetPolicyString(blocklistKey.c_str(), L"14", L"vivaldi://extensions*");
-            SetPolicyString(blocklistKey.c_str(), L"15", L"opera://extensions");
-            SetPolicyString(blocklistKey.c_str(), L"16", L"opera://extensions*");
-        } else {
-            DeletePolicySubkey(blocklistKey.c_str());
-        }
+        (void)lockExtensionUi;
+        DeletePolicySubkey(blocklistKey.c_str());
 
         if (enforceSafeSearch) {
             SetPolicyDword(k, L"ForceGoogleSafeSearch", 1);

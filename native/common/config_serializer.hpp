@@ -20,6 +20,8 @@ inline json::Value SerializeConfig(const model::ShieldConfig& cfg) {
     root["blockDoH"] = cfg.blockDoH;
     root["blockUnsupportedBrowsers"] = cfg.blockUnsupportedBrowsers;
     root["blockNewApps"] = cfg.blockNewApps;
+    root["blockVirtualMachines"] = cfg.blockVirtualMachines;
+    root["blockVpnApps"] = cfg.blockVpnApps;
     root["focusModeForceEnabled"] = cfg.focusModeForceEnabled;
     root["focusDefaultMinutes"] = cfg.focusDefaultMinutes;
     root["focusActiveUntilEpoch"] = static_cast<int64_t>(cfg.focusActiveUntilEpoch);
@@ -132,6 +134,8 @@ inline bool DeserializeConfig(const std::string& jsonText, model::ShieldConfig& 
     cfg.blockDoH = readBool("blockDoH", true);
     cfg.blockUnsupportedBrowsers = readBool("blockUnsupportedBrowsers", true);
     cfg.blockNewApps = readBool("blockNewApps", false);
+    cfg.blockVirtualMachines = readBool("blockVirtualMachines", false);
+    cfg.blockVpnApps = readBool("blockVpnApps", false);
     cfg.focusModeForceEnabled = readBool("focusModeForceEnabled", false);
     cfg.focusDefaultMinutes = static_cast<int>(root.Get("focusDefaultMinutes").AsInt(60));
     if (cfg.focusDefaultMinutes < 1) cfg.focusDefaultMinutes = 60;

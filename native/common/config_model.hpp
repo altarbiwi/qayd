@@ -62,6 +62,8 @@ struct ShieldConfig {
     bool blockDoH = true;
     bool blockUnsupportedBrowsers = true;
     bool blockNewApps = false;
+    bool blockVirtualMachines = false;
+    bool blockVpnApps = false;
     bool focusModeForceEnabled = false;
     int focusDefaultMinutes = 60;         // Default Deep Focus duration: 1 hour (60 mins)
     uint64_t focusActiveUntilEpoch = 0;   // Epoch seconds when forced Deep Focus ends (0 = indefinite legacy)

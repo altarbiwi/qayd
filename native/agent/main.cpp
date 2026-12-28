@@ -221,13 +221,51 @@ bool IsFocusScheduleActive(const qayd::model::ShieldConfig& cfg, std::set<std::s
     return active;
 }
 
-bool QueryExtensionAliveViaPipe() {
+bool IsVirtualMachineExe(const std::string& procLower) {
+    static const std::set<std::string> kVms = {
+        "virtualbox.exe", "virtualboxvm.exe", "vboxheadless.exe", "vboxsvc.exe",
+        "vmware.exe", "vmware-vmx.exe", "vmware-view.exe", "vmconnect.exe",
+        "wsl.exe", "wslhost.exe", "windowssandbox.exe", "windowssandboxclient.exe",
+        "qemu-system-x86_64.exe", "qemu-system-aarch64.exe", "qemu-system-i386.exe",
+        "docker desktop.exe", "memu.exe", "bluestacks.exe", "hd-player.exe",
+        "nox.exe", "ldplayer.exe", "dnplayer.exe"
+    };
+    return kVms.count(procLower) > 0;
+}
+
+bool IsVpnExe(const std::string& procLower) {
+    static const std::set<std::string> kVpns = {
+        "cloudflare warp.exe", "warp-svc.exe", "protonvpn.exe", "protonvpnservice.exe",
+        "nordvpn.exe", "nordvpn-service.exe", "expressvpn.exe", "windscribe.exe",
+        "windscribeservice.exe", "psiphon3.exe", "psiphon-tunnel-core.exe",
+        "mullvad-vpn.exe", "mullvad-daemon.exe", "hotspotshield.exe",
+        "cyberghost.exe", "surfshark.exe", "pia-client.exe", "openvpn.exe",
+        "openvpn-gui.exe", "wireguard.exe", "tor.exe", "v2ray.exe", "v2rayn.exe",
+        "clash.exe", "clash for windows.exe", "shadowsocks.exe", "ultrasurf.exe",
+        "betternet.exe", "hideme.exe", "tailscale.exe", "tailscaled.exe"
+    };
+    return kVpns.count(procLower) > 0;
+}
+
+void RecordBlockedNewApp(const std::string& exe, const std::string& fullPath) {
+    qayd::json::Object req;
+    req["cmd"] = "RECORD_BLOCKED_NEW_APP";
+    req["exe"] = exe;
+    req["path"] = fullPath;
+    std::string line = qayd::json::Dump(qayd::json::Value(std::move(req)), 0) + "\n";
+    std::string resp;
+    CallPipeLine(line, resp);
+}
+
+bool QueryExtensionStatusViaPipe(bool& outGraceActive) {
+    outGraceActive = false;
     std::string respStr;
     if (!CallPipeLine("{\"cmd\":\"GET_STATUS\"}\n", respStr)) {
         return true; // Do not false-kill if service is temporarily restarting
     }
     qayd::json::Value doc;
     if (!qayd::json::Parse(respStr, doc) || !doc.IsObject()) return true;
+    outGraceActive = doc.Get("extReinstallGraceActive").AsBool(false);
     return doc.Get("extensionAlive").AsBool(false);
 }
 
@@ -240,8 +278,9 @@ void EnforceRunningProcesses(const qayd::model::ShieldConfig& cfg) {
     static uint64_t s_chromiumFirstSeenTick = 0;
     bool anyEnforcedChromiumRunning = false;
     bool extAlive = true;
+    bool extGraceActive = false;
     if (cfg.enforceExtensionLock) {
-        extAlive = QueryExtensionAliveViaPipe();
+        extAlive = QueryExtensionStatusViaPipe(extGraceActive);
     }
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -282,6 +321,18 @@ void EnforceRunningProcesses(const qayd::model::ShieldConfig& cfg) {
                 }
             }
 
+            // 2b. Virtual Machines & Android Emulators Blocker (optional — off by default for work users)
+            if (!shouldTerminate && cfg.blockVirtualMachines && IsVirtualMachineExe(procLower)) {
+                shouldTerminate = true;
+                reason = "جهاز افتراضي أو محاكي محظور";
+            }
+
+            // 2c. VPN & Circumvention Apps Blocker (optional — off by default for work users)
+            if (!shouldTerminate && cfg.blockVpnApps && IsVpnExe(procLower)) {
+                shouldTerminate = true;
+                reason = "تطبيق VPN محظور";
+            }
+
             // 3. Focus Mode Whitelist Enforcement (applies to apps with visible windows or known distracting apps)
             if (!shouldTerminate && focusActive) {
                 // In Focus Mode, terminate browsers & blocked apps unless explicitly whitelisted
@@ -291,17 +342,19 @@ void EnforceRunningProcesses(const qayd::model::ShieldConfig& cfg) {
                 }
             }
 
-            // 4. Browser Extension Heartbeat Enforcement (Chromium browsers)
+            // 4. Browser Extension Heartbeat Enforcement (paused during 2-min safe reinstall window!)
             if (!shouldTerminate && cfg.enforceExtensionLock &&
                 (procLower == "chrome.exe" || procLower == "msedge.exe" ||
                  procLower == "brave.exe" || procLower == "vivaldi.exe" || procLower == "opera.exe")) {
                 anyEnforcedChromiumRunning = true;
-                if (s_chromiumFirstSeenTick == 0) {
+                if (extGraceActive || extAlive) {
+                    s_chromiumFirstSeenTick = 0;
+                } else if (s_chromiumFirstSeenTick == 0) {
                     s_chromiumFirstSeenTick = GetTickCount64();
-                } else if (!extAlive && (GetTickCount64() - s_chromiumFirstSeenTick) > 12000ULL) {
+                } else if ((GetTickCount64() - s_chromiumFirstSeenTick) > 12000ULL) {
                     shouldTerminate = true;
                     reason = "إضافة الحماية في المتصفح معطّلة أو محذوفة";
-                    detail = procName + " — أعد تفعيل إضافة قَيد أو تواصل مع شريك المساءلة";
+                    detail = procName + " — أعد تفعيل إضافة قَيد من صفحة الإضافات";
                 }
             }
 
@@ -364,7 +417,8 @@ void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldCon
                 TerminateProcess(hKill, 1);
                 CloseHandle(hKill);
             }
-            ShowBlockOverlay("تطبيق جديد غير معتمد", procName, cfg);
+            RecordBlockedNewApp(procName, WideToUtf8(fullExePath));
+            ShowBlockOverlay("تطبيق جديد غير معتمد — يمكنك طلب السماح به من شريك الأمان داخل قَيد", procName, cfg);
             return;
         }
     }
@@ -386,26 +440,6 @@ void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldCon
             titleLower.find("private browsing") != std::string::npos) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             ShowBlockOverlay("التصفح الخفي محظور", procName, cfg);
-            return;
-        }
-    }
-
-    // 2b. Instant Extensions / Policy page blocker (prevents deleting extension even before browser restart!)
-    if (isBrowser && cfg.enforceExtensionLock) {
-        if (titleLower.find("chrome://extensions") != std::string::npos ||
-            titleLower.find("edge://extensions") != std::string::npos ||
-            titleLower.find("brave://extensions") != std::string::npos ||
-            titleLower.find("opera://extensions") != std::string::npos ||
-            titleLower.find("vivaldi://extensions") != std::string::npos ||
-            titleLower.find("extensions - ") == 0 ||
-            titleUtf8.find("الإضافات - ") == 0 ||
-            titleUtf8 == "الإضافات" ||
-            titleLower == "extensions" ||
-            titleLower.find("policies - ") == 0 ||
-            titleUtf8.find("السياسات - ") == 0 ||
-            titleUtf8 == "السياسات") {
-            CloseBrowserTabOrMinimizeWindow(hwnd, true);
-            ShowBlockOverlay("صفحة الإضافات مقفلة", "أوقف قفل إضافة المتصفح عبر شريك الأمان أولاً", cfg);
             return;
         }
     }
@@ -478,15 +512,6 @@ void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldCon
 
     // 4. Evaluate Blocked Domains & Instant URL Rules
     std::string collectedLower = qayd::model::ToLowerAscii(collectedText);
-    if (isBrowser && cfg.enforceExtensionLock) {
-        if (collectedLower.find("://extensions") != std::string::npos ||
-            collectedLower.find("://policy") != std::string::npos ||
-            collectedLower.find("chrome://settings/extensions") != std::string::npos) {
-            CloseBrowserTabOrMinimizeWindow(hwnd, true);
-            ShowBlockOverlay("صفحة الإضافات مقفلة", procName, cfg);
-            return;
-        }
-    }
 
     if (cfg.blockYouTubeShorts && isBrowser &&
         collectedLower.find("youtube.com/shorts") != std::string::npos) {

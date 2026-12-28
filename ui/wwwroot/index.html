@@ -211,9 +211,25 @@
             <div class="group-row">
               <div class="toggle-info">
                 <strong>حظر البرامج المثبّتة حديثاً</strong>
-                <span>يعتمد برامجك الحالية تلقائياً ويمنع أي برنامج جديد</span>
+                <span>يعتمد برامجك الحالية تلقائياً ويمنع أي برنامج جديد (يمكنك طلب السماح لأي برنامج من تبويب «الحظر ← التطبيقات»)</span>
               </div>
               <label class="liquid-switch"><input type="checkbox" id="swBlockNewApps" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر الأجهزة الافتراضية والمحاكيات</strong>
+                <span>يمنع VirtualBox و VMware و WSL و Windows Sandbox ومحاكي أندرويد (مطفأ افتراضياً لمن يحتاجها للعمل)</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swBlockVms" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر تطبيقات الـ VPN وكسر الحجب</strong>
+                <span>يمنع WARP و ProtonVPN و Windscribe و Psiphon و NordVPN و OpenVPN و Tailscale (مطفأ افتراضياً)</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swBlockVpns" /><span></span></label>
             </div>
 
             <div class="group-row">
@@ -226,8 +242,8 @@
 
             <div class="group-row">
               <div class="toggle-info">
-                <strong>قفل إضافة المتصفح ومنع حذفها</strong>
-                <span>يغلق صفحة الإضافات ويغلق المتصفح إذا أُزيلت إضافة قَيد</span>
+                <strong>إلزام إضافة قَيد لتشغيل المتصفح</strong>
+                <span>يغلق المتصفح خلال 12 ثانية إذا حُذفت الإضافة أو عُطّلت — دون منعك من الدخول لإعادتها</span>
               </div>
               <label class="liquid-switch"><input type="checkbox" id="swExtLock" /><span></span></label>
             </div>
@@ -238,7 +254,7 @@
                   إضافة المتصفح
                   <span class="ext-status-pill" id="extStatusPill">غير متصلة</span>
                 </strong>
-                <span>تعمل على أغلب المتصفحات: Chrome · Edge · Brave · Opera · Vivaldi (ينسخ المسار ويفتح صفحة الإضافات)</span>
+                <span>يعطيك مهلة دقيقتين تلقائياً لإعادة التركيب دون إغلاق المتصفح — Chrome · Edge · Brave · Opera · Vivaldi</span>
               </div>
               <div class="browser-link-btns">
                 <button type="button" class="pill-btn primary sm" data-ext-browser="chrome">Chrome</button>
@@ -372,6 +388,18 @@
                 <button class="pill-btn soft sm" id="openAddBrowserBtn">+ متصفح</button>
               </div>
               <div class="chips-area" id="browsersChips"></div>
+            </div>
+          </div>
+
+          <div class="glass-card panel" style="margin-top:16px;">
+            <div class="panel-head">
+              <div>
+                <h3>برامج جديدة محظورة بانتظار الموافقة</h3>
+                <span class="muted-small">أي برنامج جديد منعه خيار «حظر البرامج المثبّتة حديثاً» يظهر هنا لتطلب السماح له فقط من شريك الأمان</span>
+              </div>
+            </div>
+            <div class="list-area" id="blockedNewAppsList">
+              <div class="empty-hint">لا توجد برامج جديدة محظورة حالياً.</div>
             </div>
           </div>
         </div>
@@ -546,6 +574,15 @@
           <label class="liquid-switch"><input type="checkbox" id="swTamperAlert" /><span></span></label>
         </div>
 
+        <!-- Standard User Security Tip (against AI agents & Admin bypasses) -->
+        <div class="glass-card panel" style="margin-bottom:16px;">
+          <h3>نصيحة أمان ذهبية (ضد وكلاء الذكاء الاصطناعي والتحايل)</h3>
+          <p class="muted-small" style="line-height:1.8;margin-top:4px;">
+            تم قفل مفاتيح الخدمة والملفات ورموز الموافقة بصلاحية <strong>SYSTEM</strong> وتفعيل رصد أوامر <code>schtasks</code> و<code>PsExec</code> و<code>-EncodedCommand</code> و<code>netsh</code>.
+            ولحماية 100% ضد أي وكيل ذكاء اصطناعي، استخدم يومياً <strong>حساب ويندوز عادي (Standard User)</strong> واحفظ كلمة مرور حساب المسؤول (Admin) لدى شريك الأمان.
+          </p>
+        </div>
+
         <!-- Pending Per-Action Requests & Uninstall -->
         <div class="glass-card panel unlock-panel">
           <div class="panel-head">
@@ -666,6 +703,6 @@
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="app.js?v=13"></script>
+  <script src="app.js?v=14"></script>
 </body>
 </html>

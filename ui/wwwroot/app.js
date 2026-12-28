@@ -20,12 +20,13 @@
     selectedDelayMins: 1440,
     onbIndex: 0,
     pendingList: [],
+    blockedNewApps: [],
     eventsList: [],
     installedAppsCache: null,
     updateInfo: null,
     updatePollingTimer: null,
     status: {
-      appVersion: "2.5.0",
+      appVersion: "2.6.0",
       protectionEnabled: true,
       dnsProxyRunning: false,
       extensionAlive: false,
@@ -44,6 +45,8 @@
       blockDoH: true,
       blockUnsupportedBrowsers: true,
       blockNewApps: false,
+      blockVirtualMachines: false,
+      blockVpnApps: false,
       blockYouTubeShorts: false,
       blockInstagramReels: false,
       blockTikTok: false,
@@ -301,6 +304,44 @@
       updateStatusUiOnly();
       renderPendingList();
     }
+    const bn = await pipeCall({ cmd: "GET_BLOCKED_NEW_APPS" });
+    if (bn && bn.ok && Array.isArray(bn.apps)) {
+      state.blockedNewApps = bn.apps;
+      renderBlockedNewApps();
+    }
+  }
+
+  function renderBlockedNewApps() {
+    const el = document.getElementById("blockedNewAppsList");
+    if (!el) return;
+    if (!state.blockedNewApps.length) {
+      el.innerHTML = `<div class="empty-hint">لا توجد برامج جديدة محظورة حالياً.</div>`;
+      return;
+    }
+    el.innerHTML = state.blockedNewApps.map((item) => `
+      <div class="list-row">
+        <div style="min-width:0;">
+          <strong>${escapeHtml(item.exe)}</strong>
+          <small dir="ltr" style="word-break:break-all;">${escapeHtml(item.path || "")}</small>
+        </div>
+        <div class="inline-actions" style="margin:0;flex-shrink:0;">
+          <button class="pill-btn primary sm" data-approve-new="${escapeHtml(item.exe)}">طلب السماح من الشريك</button>
+          <button class="pill-btn soft sm" data-dismiss-new="${escapeHtml(item.exe)}">إزالة</button>
+        </div>
+      </div>`).join("");
+
+    el.querySelectorAll("[data-approve-new]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const exe = b.dataset.approveNew;
+        requestLoosen("APPROVE_NEW_APP", `السماح بتثبيت وتشغيل البرنامج الجديد «${exe}»`, { exe });
+      });
+    });
+    el.querySelectorAll("[data-dismiss-new]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        await pipeCall({ cmd: "DISMISS_BLOCKED_NEW_APP", exe: b.dataset.dismissNew });
+        await refreshPending();
+      });
+    });
   }
 
   async function refreshStatusOnly() {
@@ -404,10 +445,10 @@
           } else if (resp.config) {
             applyServerConfig(resp.config);
             toast(`تم تنفيذ: ${label} ✓`, "ok");
-            if (actionType === "DISABLE_SETTING" &&
-                (payload?.field === "enforceExtensionLock" || payload?.field === "disableIncognito")) {
-              setTimeout(() => promptBrowserRestart(payload.field === "enforceExtensionLock"), 200);
+            if (actionType === "DISABLE_SETTING" && payload?.field === "disableIncognito") {
+              setTimeout(() => promptBrowserRestart(false), 200);
             }
+            refreshPending();
           }
           return true;
         }
@@ -456,9 +497,8 @@
           } else if (r.config) {
             applyServerConfig(r.config);
             toast(`تم تنفيذ الإجراء بنجاح: ${r.label || label} ✓`, "ok");
-            if (r.action === "DISABLE_SETTING" &&
-                (r.field === "enforceExtensionLock" || r.field === "disableIncognito")) {
-              setTimeout(() => promptBrowserRestart(r.field === "enforceExtensionLock"), 200);
+            if (r.action === "DISABLE_SETTING" && r.field === "disableIncognito") {
+              setTimeout(() => promptBrowserRestart(false), 200);
             }
           }
           await refreshPending();
@@ -585,6 +625,8 @@
     document.getElementById("swWaChannels").checked = !!state.cfg.blockWhatsAppChannels;
     document.getElementById("swTgSearch").checked = !!state.cfg.blockTelegramSearch;
     document.getElementById("swBlockNewApps").checked = !!state.cfg.blockNewApps;
+    document.getElementById("swBlockVms").checked = !!state.cfg.blockVirtualMachines;
+    document.getElementById("swBlockVpns").checked = !!state.cfg.blockVpnApps;
     document.getElementById("swShowBlockScreen").checked = state.cfg.showBlockScreen !== false;
     document.getElementById("swTamperAlert").checked = !!state.cfg.notifyPartnerOnTamper;
     document.getElementById("swFocusForce").checked = !!state.cfg.focusModeForceEnabled;
@@ -735,8 +777,8 @@
       const wantOn = el.checked;
       if (wantOn) {
         tighten("SET_BOOL_TRUE", { field }, `تم تفعيل ${label} ✓${extraNote ? " — " + extraNote : ""}`).then((ok) => {
-          if (ok && (field === "enforceExtensionLock" || field === "disableIncognito")) {
-            promptBrowserRestart(false, `تم تفعيل «${label}» بنجاح. لإجبار المتصفح على قراءة السياسة الجديدة فوراً، يُنصح بإعادة تشغيله بالكامل الآن.`);
+          if (ok && field === "disableIncognito") {
+            promptBrowserRestart(false, `تم تفعيل «${label}» بنجاح. لإجبار المتصفح على إخفاء وضع التصفح الخفي فوراً، يُنصح بإعادة تشغيله بالكامل الآن.`);
           }
         });
       } else {
@@ -750,10 +792,12 @@
   bindProtectionToggle("swAdult", "blockAdultSites", "تصفية المحتوى الإباحي");
   bindProtectionToggle("swSafeGoogle", "enforceSafeSearch", "البحث الآمن في Google و Bing");
   bindProtectionToggle("swSafeYouTube", "enforceYouTubeSafeSearch", "البحث الآمن في YouTube");
-  bindProtectionToggle("swIncognito", "disableIncognito", "منع التصفح الخفي", "أُغلقت الحماية الفورية؛ أعد تشغيل المتصفح لإخفاء الخيار نهائياً");
-  bindProtectionToggle("swExtLock", "enforceExtensionLock", "قفل إضافة المتصفح ومنع حذفها", "أعد تشغيل المتصفح لتفعيل القفل الكامل لصفحة الإضافات");
+  bindProtectionToggle("swIncognito", "disableIncognito", "منع التصفح الخفي");
+  bindProtectionToggle("swExtLock", "enforceExtensionLock", "إلزام إضافة قَيد لتشغيل المتصفح");
   bindProtectionToggle("swBrowsers", "blockUnsupportedBrowsers", "منع المتصفحات غير المدعومة");
   bindProtectionToggle("swStrict", "strictTamperLock", "الحماية القصوى من الحذف");
+  bindProtectionToggle("swBlockVms", "blockVirtualMachines", "حظر الأجهزة الافتراضية والمحاكيات");
+  bindProtectionToggle("swBlockVpns", "blockVpnApps", "حظر تطبيقات VPN وكسر الحجب");
   bindProtectionToggle("swShorts", "blockYouTubeShorts", "حظر YouTube Shorts");
   bindProtectionToggle("swReels", "blockInstagramReels", "حظر Instagram Reels");
   bindProtectionToggle("swTikTok", "blockTikTok", "حظر TikTok");
@@ -858,8 +902,12 @@
   document.getElementById("retryConnectBtn").addEventListener("click", loadAll);
 
   async function linkBrowserExtension(browser = "auto") {
+    // Automatically grant a 2-minute safe window to re-add the Qayd extension without the browser slamming shut!
+    if (state.online) {
+      await pipeCall({ cmd: "ALLOW_EXT_REINSTALL" });
+    }
     const r = await nativeSend("open_chrome_extensions", { browser });
-    if (r && r.ok) toast("تم نسخ مسار الإضافة وفتح صفحة الإضافات — فعّل وضع المطور ثم «تحميل إضافة مفكوكة» ✓", "ok");
+    if (r && r.ok) toast("تم منح مهلة دقيقتين لإعادة تركيب الإضافة ونسخ المسار — فعّل وضع المطور ثم «تحميل إضافة مفكوكة» ✓", "ok");
     else toast("مسار الإضافة: C:\\Program Files\\Qayd\\extension", "warn");
   }
   document.querySelectorAll("[data-ext-browser]").forEach((btn) => {

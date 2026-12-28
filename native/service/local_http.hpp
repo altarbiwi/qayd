@@ -10,9 +10,11 @@
 
 #include "../common/config_model.hpp"
 #include "../common/json_lite.hpp"
+#include "../common/win_crypto.hpp"
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -26,6 +28,34 @@ public:
     ~LocalRulesServer() { Stop(); }
 
     void SetEventCallback(EventCallback cb) { onEvent_ = std::move(cb); }
+
+    void SetHeartbeatToken(const std::string& tok) {
+        std::lock_guard lk(tokMu_);
+        heartbeatToken_ = tok;
+    }
+
+    bool IsAuthorizedHeartbeat(const std::string& rawHttpReq) {
+        std::string expected;
+        {
+            std::lock_guard lk(tokMu_);
+            expected = heartbeatToken_;
+        }
+        if (expected.empty()) return true; // Only before token initialized
+        // Match case-insensitive "X-Qayd-Token:" header or "?t=<tok>" query parameter
+        std::string reqLower = model::ToLowerAscii(rawHttpReq);
+        std::string hdrName = "x-qayd-token:";
+        size_t pos = reqLower.find(hdrName);
+        if (pos != std::string::npos) {
+            size_t valStart = pos + hdrName.size();
+            while (valStart < rawHttpReq.size() && (rawHttpReq[valStart] == ' ' || rawHttpReq[valStart] == '\t')) ++valStart;
+            size_t valEnd = rawHttpReq.find_first_of("\r\n", valStart);
+            std::string supplied = rawHttpReq.substr(valStart, valEnd == std::string::npos ? std::string::npos : (valEnd - valStart));
+            if (crypto::ConstantTimeEquals(supplied, expected)) return true;
+        }
+        std::string qMarker = "t=" + expected;
+        if (rawHttpReq.find(qMarker) != std::string::npos) return true;
+        return false;
+    }
 
     void UpdateConfig(const model::ShieldConfig& cfg) {
         std::unique_lock lk(mu_);
@@ -86,6 +116,8 @@ private:
     SOCKET listenSock_ = INVALID_SOCKET;
     std::thread worker_;
     std::shared_mutex mu_;
+    std::mutex tokMu_;
+    std::string heartbeatToken_;
     model::ShieldConfig cfg_;
     EventCallback onEvent_;
 
@@ -142,35 +174,46 @@ private:
         std::string req(buf, static_cast<size_t>(n));
 
         std::string body = "{}";
+        std::string statusLine = "HTTP/1.1 200 OK";
         if (req.rfind("GET /api/v1/extension/rules", 0) == 0) {
-            if (req.find("hb=1") != std::string::npos) {
+            if (req.find("hb=1") != std::string::npos && IsAuthorizedHeartbeat(req)) {
                 lastHeartbeatTickMs_.store(GetTickCount64());
             }
             body = BuildRulesJson();
         } else if (req.rfind("POST /api/v1/extension/heartbeat", 0) == 0) {
-            lastHeartbeatTickMs_.store(GetTickCount64());
-            body = "{\"ok\":true}";
+            if (!IsAuthorizedHeartbeat(req)) {
+                statusLine = "HTTP/1.1 403 Forbidden";
+                body = "{\"ok\":false,\"error\":\"Invalid extension token\"}";
+            } else {
+                lastHeartbeatTickMs_.store(GetTickCount64());
+                body = "{\"ok\":true}";
+            }
         } else if (req.rfind("GET /api/v1/extension/status", 0) == 0) {
             uint64_t age = GetLastHeartbeatAgeMs();
             bool alive = (age <= 45000ULL);
             body = "{\"alive\":" + std::string(alive ? "true" : "false") +
                    ",\"ageMs\":" + std::to_string(age == UINT64_MAX ? -1LL : static_cast<int64_t>(age)) + "}";
         } else if (req.rfind("POST /api/v1/extension/event", 0) == 0) {
-            lastHeartbeatTickMs_.store(GetTickCount64());
-            size_t bodyPos = req.find("\r\n\r\n");
-            if (bodyPos != std::string::npos && onEvent_) {
-                json::Value ev;
-                if (json::Parse(req.substr(bodyPos + 4), ev) && ev.IsObject()) {
-                    onEvent_("extension", ev.Get("reason").AsString("blocked"), ev.Get("detail").AsString(ev.Get("url").AsString()));
+            if (IsAuthorizedHeartbeat(req)) {
+                lastHeartbeatTickMs_.store(GetTickCount64());
+                size_t bodyPos = req.find("\r\n\r\n");
+                if (bodyPos != std::string::npos && onEvent_) {
+                    json::Value ev;
+                    if (json::Parse(req.substr(bodyPos + 4), ev) && ev.IsObject()) {
+                        onEvent_("extension", ev.Get("reason").AsString("blocked"), ev.Get("detail").AsString(ev.Get("url").AsString()));
+                    }
                 }
+                body = "{\"ok\":true}";
+            } else {
+                statusLine = "HTTP/1.1 403 Forbidden";
+                body = "{\"ok\":false,\"error\":\"Invalid extension token\"}";
             }
-            body = "{\"ok\":true}";
         } else if (req.rfind("OPTIONS ", 0) == 0) {
             std::string cors =
                 "HTTP/1.1 204 No Content\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type\r\n"
+                "Access-Control-Allow-Headers: Content-Type, X-Qayd-Token\r\n"
                 "Connection: close\r\n\r\n";
             send(s, cors.data(), static_cast<int>(cors.size()), 0);
             closesocket(s);
@@ -178,7 +221,7 @@ private:
         }
 
         std::string resp =
-            "HTTP/1.1 200 OK\r\n"
+            statusLine + "\r\n"
             "Content-Type: application/json; charset=utf-8\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Cache-Control: no-store\r\n"

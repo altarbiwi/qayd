@@ -22,10 +22,26 @@ let cachedRules = {
   domainExceptions: [] // [{ domain, mode: "exempt_keywords"|"exempt_all_keywords", keywords: [] }]
 };
 
+let extAuthToken = "";
+async function loadAuthToken() {
+  if (extAuthToken) return extAuthToken;
+  try {
+    const r = await fetch(chrome.runtime.getURL("ext_token.json"), { cache: "no-store" });
+    if (r.ok) {
+      const d = await r.json();
+      if (d && typeof d.token === "string") extAuthToken = d.token;
+    }
+  } catch {}
+  return extAuthToken;
+}
+
 async function syncRulesFromService() {
   try {
+    const tok = await loadAuthToken();
+    const headers = tok ? { "X-Qayd-Token": tok } : {};
     const resp = await fetch(`${LOCAL_API}/api/v1/extension/rules?hb=1`, {
       method: "GET",
+      headers,
       cache: "no-store"
     });
     if (!resp.ok) return;
@@ -168,9 +184,12 @@ function checkUrlViolation(urlStr) {
 async function blockTab(tabId, reason, detail, originalUrl) {
   // Always notify local service for event log
   try {
+    const tok = await loadAuthToken();
+    const headers = { "Content-Type": "application/json" };
+    if (tok) headers["X-Qayd-Token"] = tok;
     await fetch(`${LOCAL_API}/api/v1/extension/event`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ reason, detail, url: originalUrl, timestamp: Date.now() })
     });
   } catch {}
@@ -253,7 +272,9 @@ setInterval(syncRulesFromService, SYNC_INTERVAL_MS);
 // Also ping heartbeat on startup, alarms (survives MV3 worker sleep), and tab activity
 async function sendHeartbeat() {
   try {
-    await fetch(`${LOCAL_API}/api/v1/extension/heartbeat`, { method: "POST", cache: "no-store" });
+    const tok = await loadAuthToken();
+    const headers = tok ? { "X-Qayd-Token": tok } : {};
+    await fetch(`${LOCAL_API}/api/v1/extension/heartbeat`, { method: "POST", headers, cache: "no-store" });
   } catch {}
 }
 chrome.alarms.create("qaydKeepAlive", { periodInMinutes: 0.5 });

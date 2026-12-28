@@ -40,6 +40,7 @@ constexpr wchar_t kAdultListPath[] = L"C:\\ProgramData\\Qayd\\adult_domains.txt"
 constexpr wchar_t kInstallDir[] = L"C:\\Program Files\\Qayd";
 constexpr wchar_t kUninstallFlag[] = L"C:\\ProgramData\\Qayd\\uninstall_authorized.flag";
 constexpr wchar_t kStatsPath[] = L"C:\\ProgramData\\Qayd\\stats.json";
+constexpr wchar_t kExtTokenPath[] = L"C:\\ProgramData\\Qayd\\ext_token.txt";
 
 SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
 SERVICE_STATUS g_serviceStatus{};
@@ -54,6 +55,8 @@ qayd::http::LocalRulesServer g_httpServer;
 qayd::accountability::AccountabilityManager g_accMgr;
 qayd::events::EventLog g_eventLog;
 qayd::updater::UpdateManager g_updater;
+qayd::ipc::PipeServer* g_pipeServerPtr = nullptr;
+std::string g_extAuthToken;
 std::atomic<uint64_t> g_lastTamperEmailTickMs{ 0 };
 std::atomic<uint64_t> g_lastViolationEmailTickMs{ 0 };
 
@@ -207,6 +210,31 @@ void EnsureDataFiles() {
         stf << "{\"installEpoch\":" << nowEp << ",\"blockedCount\":0}\n";
     }
 
+    // Generate or load per-install extension heartbeat token (stops blind unauthenticated spoof curls!)
+    std::string tok;
+    if (fs::exists(kExtTokenPath)) {
+        std::ifstream tf(kExtTokenPath, std::ios::binary);
+        std::getline(tf, tok);
+        while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n' || tok.back() == ' ')) tok.pop_back();
+    }
+    if (tok.size() < 32) {
+        tok = qayd::crypto::ToHex(qayd::crypto::RandomBytes(16));
+        std::ofstream tf(kExtTokenPath, std::ios::binary | std::ios::trunc);
+        tf << tok << "\n";
+    }
+    g_extAuthToken = tok;
+    qayd::acl::LockNtfsPath(kExtTokenPath, false);
+
+    // Sync token into extension folder so background.js can authenticate heartbeats
+    fs::path extDir = fs::path(kInstallDir) / L"extension";
+    if (fs::exists(extDir)) {
+        fs::path tokJson = extDir / L"ext_token.json";
+        std::ofstream jf(tokJson.c_str(), std::ios::binary | std::ios::trunc);
+        if (jf.is_open()) {
+            jf << "{\"token\":\"" << tok << "\"}\n";
+        }
+    }
+
     std::lock_guard lk(g_cfgMu);
     g_config = loaded;
 }
@@ -268,6 +296,8 @@ bool PrepareAuthorizedUninstall() {
         flag << "AUTHORIZED\n";
     }
     qayd::tamper::EnforceLocalDnsOnAdapters(false);
+    qayd::acl::UnlockServiceRegistryKey(kServiceName);
+    qayd::acl::UnlockServiceRegistryKey(kGuardServiceName);
     qayd::acl::UnlockServiceDacl(kServiceName);
     qayd::acl::UnlockServiceDacl(kGuardServiceName);
     qayd::acl::UnregisterSafeBootService(kServiceName);
@@ -305,6 +335,9 @@ qayd::json::Object BuildStatus() {
     uint64_t hbAge = g_httpServer.GetLastHeartbeatAgeMs();
     st["extensionAlive"] = (hbAge <= 45000ULL);
     st["extensionHeartbeatAgeMs"] = (hbAge == UINT64_MAX) ? static_cast<int64_t>(-1) : static_cast<int64_t>(hbAge);
+    uint64_t graceUntil = g_pipeServerPtr ? g_pipeServerPtr->GetExtReinstallUntilEpoch() : 0;
+    st["extReinstallGraceActive"] = (graceUntil > 0 && nowEp < graceUntil);
+    st["extReinstallGraceUntilEpoch"] = static_cast<int64_t>(graceUntil);
     return st;
 }
 
@@ -352,6 +385,11 @@ void RunCoreLoop(bool isService) {
         HandleEventAndPartnerAlert(source, reason, detail);
     });
 
+    g_httpServer.SetHeartbeatToken(g_extAuthToken);
+    g_accMgr.SetBruteForceCallback([](const std::string& detail) {
+        HandleEventAndPartnerAlert("tamper", "محاولات تخمين متكررة لرمز شريك الأمان", detail);
+    });
+
     g_dnsProxy.Start();
     g_httpServer.Start(48721);
 
@@ -370,6 +408,7 @@ void RunCoreLoop(bool isService) {
         },
         HandleEventAndPartnerAlert,
         &g_updater);
+    g_pipeServerPtr = &pipeServer;
     pipeServer.Start();
 
     // Background blocklist bootstrap: auto-download full ~60k adult hosts list if only starter 22 exist
@@ -401,7 +440,15 @@ void RunCoreLoop(bool isService) {
         auto cfg = GetConfigCopy();
         if (cfg.strictTamperLock && !g_uninstallAuthorized.load()) {
             qayd::acl::HardenServiceDacl(kServiceName);
+            qayd::acl::HardenServiceRegistryKey(kServiceName);
+            qayd::acl::HardenServiceRegistryKey(kGuardServiceName);
             qayd::acl::LockNtfsPath(kDataDir, true);
+            if (fs::exists(L"C:\\ProgramData\\Qayd\\pending_unlock.json")) {
+                qayd::acl::LockNtfsPath(L"C:\\ProgramData\\Qayd\\pending_unlock.json", false);
+            }
+            if (fs::exists(kExtTokenPath)) {
+                qayd::acl::LockNtfsPath(kExtTokenPath, false);
+            }
             if (fs::exists(kInstallDir)) {
                 qayd::acl::LockNtfsPath(kInstallDir, true);
             }
@@ -443,6 +490,8 @@ void RunCoreLoop(bool isService) {
                 qayd::acl::RegisterSafeBootService(kServiceName);
                 if (cfg.strictTamperLock) {
                     qayd::acl::HardenServiceDacl(kServiceName);
+                    qayd::acl::HardenServiceRegistryKey(kServiceName);
+                    qayd::acl::HardenServiceRegistryKey(kGuardServiceName);
                     qayd::acl::LockNtfsPath(kDataDir, true);
                 }
             }

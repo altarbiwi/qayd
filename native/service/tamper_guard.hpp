@@ -79,12 +79,20 @@ inline bool EnforceAntiTamperProcesses(bool strictLock) {
             if (pe.th32ProcessID <= 4 || pe.th32ProcessID == selfPid) continue;
             std::wstring exe = ToLowerW(pe.szExeFile);
 
+            bool isSystemEscalationTool =
+                (exe == L"psexec.exe" || exe == L"psexec64.exe" ||
+                 exe == L"paexec.exe" || exe == L"nsudo.exe" ||
+                 exe == L"advancedrun.exe" || exe == L"powerrun.exe");
+
             bool inspectCmdLine =
+                isSystemEscalationTool ||
                 (exe == L"sc.exe" || exe == L"net.exe" || exe == L"net1.exe" ||
                  exe == L"taskkill.exe" || exe == L"icacls.exe" || exe == L"takeown.exe" ||
                  exe == L"reg.exe" || exe == L"powershell.exe" || exe == L"pwsh.exe" ||
                  exe == L"cmd.exe" || exe == L"wmic.exe" || exe == L"bcdedit.exe" ||
-                 exe == L"wevtutil.exe");
+                 exe == L"wevtutil.exe" || exe == L"schtasks.exe" || exe == L"netsh.exe" ||
+                 exe == L"python.exe" || exe == L"python3.exe" || exe == L"node.exe" ||
+                 exe == L"cscript.exe" || exe == L"wscript.exe");
 
             if (inspectCmdLine) {
                 std::wstring cmd = ToLowerW(GetProcessCommandLine(pe.th32ProcessID));
@@ -93,7 +101,8 @@ inline bool EnforceAntiTamperProcesses(bool strictLock) {
                 bool targetsQayd =
                     ContainsW(cmd, L"qayd") ||
                     ContainsW(cmd, L"programdata\\qayd") ||
-                    ContainsW(cmd, L"program files\\qayd");
+                    ContainsW(cmd, L"program files\\qayd") ||
+                    ContainsW(cmd, L"services\\qayd");
 
                 bool dangerousAction =
                     ContainsW(cmd, L"stop") || ContainsW(cmd, L"delete") ||
@@ -101,17 +110,42 @@ inline bool EnforceAntiTamperProcesses(bool strictLock) {
                     ContainsW(cmd, L"/f") || ContainsW(cmd, L"/im") ||
                     ContainsW(cmd, L"takeown") || ContainsW(cmd, L"icacls") ||
                     ContainsW(cmd, L"remove-item") || ContainsW(cmd, L"stop-service") ||
-                    ContainsW(cmd, L"set-service") || ContainsW(cmd, L"safeboot");
+                    ContainsW(cmd, L"set-service") || ContainsW(cmd, L"safeboot") ||
+                    ContainsW(cmd, L"start=") || ContainsW(cmd, L"rmtree") ||
+                    ContainsW(cmd, L"unlink") || ContainsW(cmd, L"terminate") ||
+                    ContainsW(cmd, L"kill") || ContainsW(cmd, L"\\start");
 
                 bool targetsPolicies =
                     ContainsW(cmd, L"policies\\google\\chrome") ||
                     ContainsW(cmd, L"policies\\microsoft\\edge") ||
+                    ContainsW(cmd, L"policies\\brave") ||
+                    ContainsW(cmd, L"policies\\vivaldi") ||
                     ContainsW(cmd, L"policies\\mozilla\\firefox") ||
-                    ContainsW(cmd, L"extensioninstallforcelist") ||
-                    ContainsW(cmd, L"dnsoverhttpsmode");
+                    ContainsW(cmd, L"dnsoverhttpsmode") ||
+                    ContainsW(cmd, L"incognitomodeavailability");
+
+                // Catch AI agent / admin script tricks: schtasks /ru SYSTEM, PsExec targeting Qayd,
+                // PowerShell -EncodedCommand targeting Qayd/DNS, or direct DNS tampering
+                bool systemTaskTamper =
+                    (exe == L"schtasks.exe" && ContainsW(cmd, L"/create") &&
+                     (targetsQayd || ContainsW(cmd, L"/ru system") || ContainsW(cmd, L"/ru \"nt authority\\system\"")));
+
+                bool dnsTamper =
+                    (exe == L"netsh.exe" && ContainsW(cmd, L"dns") &&
+                     (ContainsW(cmd, L"set") || ContainsW(cmd, L"add") || ContainsW(cmd, L"delete"))) ||
+                    ((exe == L"powershell.exe" || exe == L"pwsh.exe") &&
+                     ContainsW(cmd, L"set-dnsclientserveraddress"));
+
+                bool encodedPowershell =
+                    (exe == L"powershell.exe" || exe == L"pwsh.exe") &&
+                    (ContainsW(cmd, L"-encodedcommand") || ContainsW(cmd, L" -enc ")) &&
+                    targetsQayd;
+
+                bool psexecTamper = isSystemEscalationTool && (targetsQayd || ContainsW(cmd, L"reg ") || ContainsW(cmd, L"sc "));
 
                 if ((targetsQayd && dangerousAction) ||
-                    (targetsPolicies && (ContainsW(cmd, L"delete") || ContainsW(cmd, L"remove")))) {
+                    (targetsPolicies && (ContainsW(cmd, L"delete") || ContainsW(cmd, L"remove") || ContainsW(cmd, L"add"))) ||
+                    systemTaskTamper || dnsTamper || encodedPowershell || psexecTamper) {
                     HANDLE hKill = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
                     if (hKill) {
                         TerminateProcess(hKill, 5);

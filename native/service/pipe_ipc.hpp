@@ -87,6 +87,38 @@ private:
     std::mutex verifiedMu_;
     std::string lastVerifiedPartnerEmail_;
     std::string lastVerifiedSmtpUser_;
+    std::mutex blockedNewMu_;
+    std::atomic<uint64_t> extReinstallUntilEpoch_{ 0 };
+
+    static constexpr wchar_t kBlockedNewAppsPath[] = L"C:\\ProgramData\\Qayd\\blocked_new_apps.json";
+
+    json::Array LoadBlockedNewAppsLocked() {
+        std::ifstream ifs(kBlockedNewAppsPath, std::ios::binary);
+        if (!ifs.is_open()) return {};
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        json::Value doc;
+        if (!json::Parse(oss.str(), doc) || !doc.IsArray()) return {};
+        return doc.AsArray();
+    }
+
+    void SaveBlockedNewAppsLocked(const json::Array& arr) {
+        std::ofstream ofs(kBlockedNewAppsPath, std::ios::binary | std::ios::trunc);
+        if (ofs.is_open()) {
+            ofs << json::Dump(json::Value(arr), 2);
+        }
+    }
+
+public:
+    bool IsExtReinstallGraceActive() const {
+        uint64_t until = extReinstallUntilEpoch_.load();
+        return until > 0 && accountability::AccountabilityManager::NowEpochSec() < until;
+    }
+    uint64_t GetExtReinstallUntilEpoch() const {
+        return extReinstallUntilEpoch_.load();
+    }
+
+private:
 
     static json::Value MaskConfigForUi(const model::ShieldConfig& cfg) {
         model::ShieldConfig masked = cfg;
@@ -127,6 +159,9 @@ private:
         if (oldCfg.enforceYouTubeSafeSearch && !newCfg.enforceYouTubeSafeSearch) return false;
         if (oldCfg.blockDoH && !newCfg.blockDoH) return false;
         if (oldCfg.blockUnsupportedBrowsers && !newCfg.blockUnsupportedBrowsers) return false;
+        if (oldCfg.blockNewApps && !newCfg.blockNewApps) return false;
+        if (oldCfg.blockVirtualMachines && !newCfg.blockVirtualMachines) return false;
+        if (oldCfg.blockVpnApps && !newCfg.blockVpnApps) return false;
         if (oldCfg.enforceExtensionLock && !newCfg.enforceExtensionLock) return false;
         if (oldCfg.disableIncognito && !newCfg.disableIncognito) return false;
         if (oldCfg.blockYouTubeShorts && !newCfg.blockYouTubeShorts) return false;
@@ -177,6 +212,8 @@ private:
             return true;
         }
         if (field == "blockNewApps") { cfg.blockNewApps = val; return true; }
+        if (field == "blockVirtualMachines") { cfg.blockVirtualMachines = val; return true; }
+        if (field == "blockVpnApps") { cfg.blockVpnApps = val; return true; }
         if (field == "blockYouTubeShorts") { cfg.blockYouTubeShorts = val; return true; }
         if (field == "blockInstagramReels") { cfg.blockInstagramReels = val; return true; }
         if (field == "blockTikTok") { cfg.blockTikTok = val; return true; }
@@ -253,6 +290,12 @@ private:
             return true;
         }
         if (op == "ADD_APPROVED_APPS") {
+            // SECURITY FIX: Baseline snapshot is ONLY allowed while blockNewApps is OFF!
+            // Once blockNewApps is active, approving ANY new app requires partner approval (APPROVE_NEW_APP).
+            if (cfg.blockNewApps) {
+                outErr = "لا يمكن إضافة برامج مسموحة بعد تفعيل حظر البرامج الجديدة — اطلب موافقة الشريك.";
+                return false;
+            }
             for (const auto& item : payload.Get("apps").AsArray()) {
                 if (item.IsString() && !item.AsString().empty()) {
                     std::string lower = model::ToLowerAscii(item.AsString());
@@ -311,6 +354,21 @@ private:
         }
         if (actionType == "REMOVE_APP") {
             RemoveStringItem(cfg.blockedApps, payload.Get("value").AsString());
+            return true;
+        }
+        if (actionType == "APPROVE_NEW_APP") {
+            std::string exeLower = model::ToLowerAscii(payload.Get("exe").AsString());
+            if (exeLower.empty()) { outErr = "Empty exe name"; return false; }
+            if (std::find(cfg.approvedApps.begin(), cfg.approvedApps.end(), exeLower) == cfg.approvedApps.end()) {
+                cfg.approvedApps.push_back(exeLower);
+            }
+            std::lock_guard lk(blockedNewMu_);
+            auto arr = LoadBlockedNewAppsLocked();
+            json::Array filtered;
+            for (const auto& item : arr) {
+                if (model::ToLowerAscii(item.Get("exe").AsString()) != exeLower) filtered.push_back(item);
+            }
+            SaveBlockedNewAppsLocked(filtered);
             return true;
         }
         if (actionType == "ADD_ALLOWED_BROWSER") {
@@ -549,9 +607,70 @@ private:
             return json::Dump(json::Value(std::move(resp)), 0);
         }
 
-        if (cmd == "CANCEL_UNLOCK") {
-            acc_.CancelAllPending();
+        if (cmd == "RECORD_BLOCKED_NEW_APP") {
+            std::string exe = req.Get("exe").AsString();
+            std::string path = req.Get("path").AsString();
+            if (exe.empty()) return "{\"ok\":false}";
+            std::string exeLower = model::ToLowerAscii(exe);
+            uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+            std::lock_guard lk(blockedNewMu_);
+            auto arr = LoadBlockedNewAppsLocked();
+            bool updated = false;
+            for (auto& item : arr) {
+                if (item.IsObject() && model::ToLowerAscii(item.Get("exe").AsString()) == exeLower) {
+                    json::Object obj = item.AsObject();
+                    obj["lastBlockedEpoch"] = static_cast<int64_t>(nowEp);
+                    if (!path.empty()) obj["path"] = path;
+                    item = json::Value(std::move(obj));
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                json::Object obj;
+                obj["exe"] = exe;
+                obj["path"] = path;
+                obj["lastBlockedEpoch"] = static_cast<int64_t>(nowEp);
+                arr.insert(arr.begin(), json::Value(std::move(obj)));
+                if (arr.size() > 50) arr.resize(50);
+            }
+            SaveBlockedNewAppsLocked(arr);
             return "{\"ok\":true}";
+        }
+
+        if (cmd == "GET_BLOCKED_NEW_APPS") {
+            std::lock_guard lk(blockedNewMu_);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["apps"] = json::Value(LoadBlockedNewAppsLocked());
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "DISMISS_BLOCKED_NEW_APP") {
+            std::string exeLower = model::ToLowerAscii(req.Get("exe").AsString());
+            std::lock_guard lk(blockedNewMu_);
+            auto arr = LoadBlockedNewAppsLocked();
+            json::Array filtered;
+            for (const auto& item : arr) {
+                if (model::ToLowerAscii(item.Get("exe").AsString()) != exeLower) filtered.push_back(item);
+            }
+            SaveBlockedNewAppsLocked(filtered);
+            return "{\"ok\":true}";
+        }
+
+        // Grants a 2-minute safe window to re-add the Qayd extension without the browser slamming shut.
+        if (cmd == "ALLOW_EXT_REINSTALL") {
+            uint64_t until = accountability::AccountabilityManager::NowEpochSec() + 120ULL;
+            extReinstallUntilEpoch_.store(until);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["graceUntilEpoch"] = static_cast<int64_t>(until);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "CANCEL_UNLOCK") {
+            // Disabled bulk wipe to prevent DoS cancellation of active time-delay challenges
+            return "{\"ok\":false,\"error\":\"Use CANCEL_ACTION with a specific requestId\"}";
         }
 
         if (cmd == "CANCEL_ACTION") {
