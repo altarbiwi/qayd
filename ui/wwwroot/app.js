@@ -26,7 +26,7 @@
     updateInfo: null,
     updatePollingTimer: null,
     status: {
-      appVersion: "2.6.0",
+      appVersion: "2.7.0",
       protectionEnabled: true,
       dnsProxyRunning: false,
       extensionAlive: false,
@@ -59,6 +59,7 @@
       focusModeForceEnabled: false,
       focusDefaultMinutes: 60,
       focusActiveUntilEpoch: 0,
+      focusUndoUntilEpoch: 0,
       enforceExtensionLock: false,
       disableIncognito: true,
       upstreamDnsPrimary: "1.1.1.3",
@@ -578,6 +579,13 @@
 
     const descEl = document.getElementById("focusNowDesc");
     const cdEl = document.getElementById("focusCountdown");
+    const undoBtn = document.getElementById("undoFocusBtn");
+    const undoUntilEp = parseInt(state.cfg.focusUndoUntilEpoch, 10) || 0;
+    const undoRem = (active && undoUntilEp > nowEp) ? (undoUntilEp - nowEp) : 0;
+    if (undoBtn) {
+      undoBtn.classList.toggle("hidden", undoRem <= 0);
+      if (undoRem > 0) undoBtn.textContent = `تراجع (${undoRem} ث)`;
+    }
     if (active) {
       if (remSec >= 0) {
         cdEl.classList.remove("hidden");
@@ -806,15 +814,37 @@
   bindProtectionToggle("swTgSearch", "blockTelegramSearch", "حظر بحث تيليجرام");
   bindProtectionToggle("swTamperAlert", "notifyPartnerOnTamper", "تنبيه الشريك عند العبث أو 3 مخالفات");
 
-  // Deep Focus toggle passes chosen duration when enabling
+  // Deep Focus toggle: confirmation modal + 15-second accidental-click Undo window!
   document.getElementById("swFocusForce").addEventListener("change", (e) => {
     if (e.target.checked) {
+      e.target.checked = false; // Stay off until user confirms!
       const mins = Math.max(1, Math.min(1440, parseInt(state.cfg.focusDefaultMinutes, 10) || 60));
-      tighten("SET_BOOL_TRUE", { field: "focusModeForceEnabled", durationMinutes: mins },
-        `بدأ التركيز العميق لمدة ${mins} دقيقة ✓`);
+      openModal(
+        "تأكيد بدء التركيز العميق",
+        `<p style="line-height:1.8;font-size:15px;">هل أنت متأكد من تفعيل <strong>التركيز العميق</strong> لمدة <strong>${mins} دقيقة</strong>؟</p>
+         <p class="muted-small" style="margin-top:8px;">سيغلق المتصفحات والبرامج المشتّتة حتى انتهاء المدة — ويمكنك <strong>التراجع خلال 15 ثانية</strong> إذا ضغطته بالخطأ.</p>`,
+        async () => {
+          await tighten("SET_BOOL_TRUE", { field: "focusModeForceEnabled", durationMinutes: mins },
+            `بدأ التركيز العميق لمدة ${mins} دقيقة — متاح التراجع خلال 15 ثانية ✓`);
+          return true;
+        },
+        "نعم، ابدأ التركيز"
+      );
     } else {
       e.target.checked = true;
       requestLoosen("DISABLE_SETTING", "إلغاء تفعيل التركيز العميق", { field: "focusModeForceEnabled" });
+    }
+  });
+
+  document.getElementById("undoFocusBtn").addEventListener("click", async () => {
+    if (!state.online) return;
+    const r = await pipeCall({ cmd: "UNDO_DEEP_FOCUS" });
+    if (r && r.ok && r.config) {
+      applyServerConfig(r.config);
+      toast("تم التراجع عن تفعيل التركيز العميق فوراً ✓", "ok");
+    } else {
+      toast(r?.error || "انتهت مهلة التراجع.", "warn");
+      updateFocusDurationUi();
     }
   });
 
@@ -1041,6 +1071,55 @@
 
   document.getElementById("reqUninstallBtn").addEventListener("click", () => {
     requestLoosen("UNINSTALL", "إزالة برنامج قَيد بالكامل من الجهاز", {});
+  });
+
+  document.getElementById("sendRecoveryBtn").addEventListener("click", async () => {
+    if (!state.online) return toast("وضع المعاينة — شغّل المثبّت أولاً.", "warn");
+    toast("جاري إنشاء وإرسال رمز طوارئ سري لشريكك...", "ok");
+    const r = await pipeCall({ cmd: "SEND_RECOVERY_CODE" });
+    if (r && r.ok) {
+      toast("تم إرسال رمز الطوارئ لمرة واحدة إلى بريد شريكك بنجاح ✓", "ok");
+      if (r.config) applyServerConfig(r.config);
+    } else {
+      toast(r?.error || "تعذّر إرسال رمز الطوارئ.", "err");
+    }
+  });
+
+  document.getElementById("useRecoveryBtn").addEventListener("click", () => {
+    openModal(
+      "استخدام رمز الطوارئ السري (بدون بريد أو إنترنت)",
+      `<p class="muted-small" style="margin-bottom:10px;line-height:1.7;">أدخل رمز الطوارئ المكوّن من 16 حرفاً الذي وصَل شريك الأمان (يُستخدم لمرة واحدة فقط):</p>
+       <div class="field" style="margin-bottom:10px;">
+         <label>رمز الطوارئ</label>
+         <input id="mRecCode" dir="ltr" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" />
+       </div>
+       <div class="field">
+         <label>الإجراء المطلوب</label>
+         <select id="mRecTarget">
+           <option value="RESET_ACCOUNTABILITY">فك قفل الإعدادات لإعادة ضبط بريد/رمز الشريك</option>
+           <option value="UNINSTALL">تجهيز إزالة برنامج قَيد بالكامل</option>
+         </select>
+       </div>`,
+      async () => {
+        const code = (document.getElementById("mRecCode").value || "").trim();
+        const target = document.getElementById("mRecTarget").value;
+        if (!code) { toast("أدخل رمز الطوارئ أولاً.", "warn"); return false; }
+        const r = await pipeCall({ cmd: "USE_RECOVERY_CODE", code, target });
+        if (r && r.ok) {
+          if (r.uninstallAuthorized) {
+            toast("تمت الموافقة وتجهيز الإزالة برمز الطوارئ ✓", "ok");
+          } else {
+            if (r.config) applyServerConfig(r.config);
+            toast("تم فك قفل إعدادات الشريك بنجاح — أعد ضبط البريد أو الرمز الآن ✓", "ok");
+          }
+          await refreshPending();
+          return true;
+        }
+        toast(r?.error || "رمز الطوارئ غير صحيح.", "err");
+        return false;
+      },
+      "تطبيق رمز الطوارئ"
+    );
   });
 
   // --- Reusable Liquid Glass Modal ---

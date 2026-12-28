@@ -243,7 +243,7 @@
             <div class="group-row">
               <div class="toggle-info">
                 <strong>إلزام إضافة قَيد لتشغيل المتصفح</strong>
-                <span>يغلق المتصفح خلال 12 ثانية إذا حُذفت الإضافة أو عُطّلت — دون منعك من الدخول لإعادتها</span>
+                <span>يغلق المتصفح خلال 8–18 ثانية إذا حُذفت الإضافة أو عُطّلت — دون منعك من الدخول لإعادتها</span>
               </div>
               <label class="liquid-switch"><input type="checkbox" id="swExtLock" /><span></span></label>
             </div>
@@ -423,6 +423,7 @@
               <p id="focusNowDesc">فعّله فوراً لإبعاد المتصفحات والبرامج المشتّتة مؤقتاً أثناء عملك أو دراستك (ساعة افتراضياً).</p>
             </div>
             <div class="focus-btns">
+              <button type="button" class="pill-btn danger sm hidden" id="undoFocusBtn">تراجع (15 ث)</button>
               <div class="focus-countdown hidden" id="focusCountdown">60:00</div>
               <label class="liquid-switch lg"><input type="checkbox" id="swFocusForce" /><span></span></label>
             </div>
@@ -521,7 +522,7 @@
 
         <div class="glass-card panel mode-panel hidden" id="modePanelEmail">
           <h3>ربط البريد الإلكتروني ببساطة</h3>
-          <p class="muted-small">اختر نوع البريد الذي سيُرسل منه التنبيه، ثم أدخل البيانات فقط — لا حاجة لأي إعدادات تقنية!</p>
+          <p class="muted-small">اختر نوع البريد الذي سيُرسل منه التنبيه، ثم أدخل البيانات فقط — لا حاجة لأي إعدادات تقنية! (ملاحظة: حسابات Google الخاضعة لـ Family Link ترفض الإرسال عبر SMTP — استخدم أي بريد عادي غير خاضع للرقابة كبريد إرسال).</p>
           <div class="provider-pills" id="providerPills">
             <button class="delay-pill active" data-host="smtp.gmail.com" data-port="587">Gmail</button>
             <button class="delay-pill" data-host="smtp-mail.outlook.com" data-port="587">Outlook / Hotmail</button>
@@ -549,6 +550,7 @@
             <button class="pill-btn soft" id="testEmailBtn">إرسال رسالة تجربة</button>
             <button class="pill-btn primary" id="saveEmailBtn">حفظ إعدادات البريد</button>
           </div>
+          <p class="muted-small" style="margin-top:10px;">إذا تعطل بريد الإرسال بسبب Family Link أو حذف كلمة المرور، يمكنك تغيير <strong>بريد الإرسال</strong> وكلمة مرور التطبيقات مباشرة بعد نجاح «إرسال رسالة تجربة» لنفس بريد الشريك.</p>
 
           <details class="adv-details">
             <summary>إعدادات متقدمة (لا تحتاج تعديلها عادة)</summary>
@@ -574,15 +576,6 @@
           <label class="liquid-switch"><input type="checkbox" id="swTamperAlert" /><span></span></label>
         </div>
 
-        <!-- Standard User Security Tip (against AI agents & Admin bypasses) -->
-        <div class="glass-card panel" style="margin-bottom:16px;">
-          <h3>نصيحة أمان ذهبية (ضد وكلاء الذكاء الاصطناعي والتحايل)</h3>
-          <p class="muted-small" style="line-height:1.8;margin-top:4px;">
-            تم قفل مفاتيح الخدمة والملفات ورموز الموافقة بصلاحية <strong>SYSTEM</strong> وتفعيل رصد أوامر <code>schtasks</code> و<code>PsExec</code> و<code>-EncodedCommand</code> و<code>netsh</code>.
-            ولحماية 100% ضد أي وكيل ذكاء اصطناعي، استخدم يومياً <strong>حساب ويندوز عادي (Standard User)</strong> واحفظ كلمة مرور حساب المسؤول (Admin) لدى شريك الأمان.
-          </p>
-        </div>
-
         <!-- Pending Per-Action Requests & Uninstall -->
         <div class="glass-card panel unlock-panel">
           <div class="panel-head">
@@ -591,6 +584,8 @@
               <span class="muted-small">كل طلب تعطيل أو حذف يُرسل منفصلاً ولا ينفّذ إلا الإجراء المحدد فيه فقط. إضافة كلمات أو مواقع جديدة تتم فوراً بدون إذن!</span>
             </div>
             <div class="inline-actions">
+              <button class="pill-btn soft sm" id="sendRecoveryBtn">إرسال رمز طوارئ للشريك</button>
+              <button class="pill-btn soft sm" id="useRecoveryBtn">استخدام رمز الطوارئ</button>
               <button class="pill-btn danger" id="reqUninstallBtn">طلب إزالة البرنامج</button>
             </div>
           </div>
@@ -703,6 +698,6 @@
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="app.js?v=14"></script>
+  <script src="app.js?v=15"></script>
 </body>
 </html>

@@ -535,6 +535,62 @@ public:
         challenges_[reqId] = ch;
     }
 
+    static std::string NormalizeCodeInput(const std::string& raw) {
+        std::string out;
+        for (char c : raw) {
+            if (c == '-' || c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        }
+        return out;
+    }
+
+    // Generates a single-use human-readable offline recovery code formatted XXXX-XXXX-XXXX-XXXX
+    static std::string GenerateFormattedRecoveryCode() {
+        std::string b32 = crypto::ToBase32(crypto::RandomBytes(10));
+        if (b32.size() > 16) b32.resize(16);
+        std::string out;
+        for (size_t i = 0; i < b32.size(); ++i) {
+            if (i > 0 && (i % 4) == 0) out.push_back('-');
+            out.push_back(b32[i]);
+        }
+        return out;
+    }
+
+    // Assigns a freshly generated salted SHA-256 hash of a recovery code to cfg (never stores plaintext!).
+    static std::string AssignNewRecoveryCode(model::AccountabilityConfig& acc) {
+        std::string formatted = GenerateFormattedRecoveryCode();
+        std::string clean = NormalizeCodeInput(formatted);
+        acc.recoveryCodeSaltHex = crypto::ToHex(crypto::RandomBytes(16));
+        acc.recoveryCodeHashHex = HashSecretWithSalt(acc.recoveryCodeSaltHex, clean);
+        return formatted;
+    }
+
+    // Verifies the offline recovery code using the exact same brute-force lockout guard.
+    bool VerifyRecoveryCode(model::AccountabilityConfig& acc,
+                            const std::string& suppliedCode,
+                            std::string& outError,
+                            bool skipSleepForTest = false) {
+        std::lock_guard lk(mu_);
+        if (CheckLockoutLocked(outError)) return false;
+        if (acc.recoveryCodeSaltHex.empty() || acc.recoveryCodeHashHex.empty()) {
+            outError = "لا يوجد رمز طوارئ مفعّل حالياً.";
+            return false;
+        }
+        std::string clean = NormalizeCodeInput(suppliedCode);
+        std::string computed = HashSecretWithSalt(acc.recoveryCodeSaltHex, clean);
+        if (!crypto::ConstantTimeEquals(computed, acc.recoveryCodeHashHex)) {
+            RecordFailedAttemptLocked(outError, skipSleepForTest);
+            return false;
+        }
+        // Single-use: invalidate immediately after successful verification!
+        acc.recoveryCodeSaltHex.clear();
+        acc.recoveryCodeHashHex.clear();
+        failedAttempts_ = 0;
+        lockoutUntilTickMs_ = 0;
+        PersistPendingChallenges();
+        return true;
+    }
+
     int GetFailedAttempts() {
         std::lock_guard lk(mu_);
         return failedAttempts_;

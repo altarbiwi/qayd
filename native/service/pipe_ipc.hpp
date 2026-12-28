@@ -132,7 +132,17 @@ private:
             masked.accountability.partnerPinHashHex = "__SET__";
             masked.accountability.partnerPinSaltHex = "";
         }
+        if (!masked.accountability.recoveryCodeHashHex.empty()) {
+            masked.accountability.recoveryCodeHashHex = "__SET__";
+            masked.accountability.recoveryCodeSaltHex = "";
+        }
         return config::SerializeConfig(masked);
+    }
+
+    static std::string NormalizeEmail(std::string s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+        return model::ToLowerAscii(std::move(s));
     }
 
     static bool IsStrictAccountabilityConfigured(const model::ShieldConfig& curCfg) {
@@ -206,8 +216,10 @@ private:
                 if (mins > 1440) mins = 1440;
                 uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
                 cfg.focusActiveUntilEpoch = nowEp + static_cast<uint64_t>(mins) * 60ULL;
+                cfg.focusUndoUntilEpoch = nowEp + 15ULL; // 15-second accidental-click undo window
             } else {
                 cfg.focusActiveUntilEpoch = 0;
+                cfg.focusUndoUntilEpoch = 0;
             }
             return true;
         }
@@ -552,6 +564,101 @@ private:
             return json::Dump(json::Value(std::move(resp)), 0);
         }
 
+        // 15-second server-enforced accidental-click Undo for Deep Focus
+        if (cmd == "UNDO_DEEP_FOCUS") {
+            auto cfg = getCfg_();
+            uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+            if (!cfg.focusModeForceEnabled) {
+                json::Object resp;
+                resp["ok"] = true;
+                resp["config"] = MaskConfigForUi(cfg);
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            if (cfg.focusUndoUntilEpoch == 0 || nowEp > cfg.focusUndoUntilEpoch) {
+                return "{\"ok\":false,\"error\":\"انتهت مهلة التراجع (15 ثانية) — يتطلب الإيقاف الآن موافقة شريك الأمان.\"}";
+            }
+            cfg.focusModeForceEnabled = false;
+            cfg.focusActiveUntilEpoch = 0;
+            cfg.focusUndoUntilEpoch = 0;
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        // Generates a single-use offline Recovery Code and emails it ONLY to the partner
+        if (cmd == "SEND_RECOVERY_CODE") {
+            auto cfg = getCfg_();
+            if (!cfg.accountability.emailVerified || cfg.accountability.partnerEmail.empty()) {
+                return "{\"ok\":false,\"error\":\"يجب ربط وتوثيق البريد الإلكتروني للشريك أولاً لإرسال رمز الطوارئ.\"}";
+            }
+            model::AccountabilityConfig tempAcc = cfg.accountability;
+            std::string formatted = accountability::AccountabilityManager::AssignNewRecoveryCode(tempAcc);
+
+            smtp::EmailRequest mail;
+            mail.smtpHost = cfg.accountability.smtpHost;
+            mail.smtpPort = cfg.accountability.smtpPort;
+            mail.username = cfg.accountability.smtpUsername;
+            mail.password = crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
+            mail.useTls = cfg.accountability.smtpUseTls;
+            mail.fromEmail = cfg.accountability.smtpUsername;
+            mail.toEmail = cfg.accountability.partnerEmail;
+            mail.subjectUtf8 = "قَيد (Qayd) — رمز طوارئ سري للاستخدام لمرة واحدة";
+            mail.bodyUtf8 =
+                "السلام عليكم،\n\n"
+                "هذا هو رمز الطوارئ السري الخاص ببرنامج قَيد (Qayd) للجهاز (" + cfg.accountability.deviceId + ").\n"
+                "يُستخدم لمرة واحدة فقط في حال تعطل البريد الإلكتروني أو انقطاع الإنترنت (أو مشكلة Family Link):\n\n"
+                + formatted + "\n\n"
+                "احتفظ به لديك فقط ولا تشاركه مع صاحب الجهاز إلا عند الحاجة الضرورية.\n";
+
+            auto sendRes = smtp::SendEmail(mail);
+            SecureZeroMemory(formatted.data(), formatted.size());
+            if (!sendRes.success) {
+                json::Object resp;
+                resp["ok"] = false;
+                resp["error"] = "تعذّر إرسال رمز الطوارئ: " + sendRes.error;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            cfg.accountability.recoveryCodeSaltHex = tempAcc.recoveryCodeSaltHex;
+            cfg.accountability.recoveryCodeHashHex = tempAcc.recoveryCodeHashHex;
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        // Consumes the single-use offline Recovery Code (with brute-force lockout protection!)
+        if (cmd == "USE_RECOVERY_CODE") {
+            auto cfg = getCfg_();
+            std::string code = req.Get("code").AsString();
+            std::string target = req.Get("target").AsString("RESET_ACCOUNTABILITY");
+            std::string err;
+            if (!acc_.VerifyRecoveryCode(cfg.accountability, code, err)) {
+                json::Object resp;
+                resp["ok"] = false;
+                resp["error"] = err;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            if (target == "UNINSTALL") {
+                updateCfg_(cfg, true);
+                bool ok = prepareUninstall_();
+                return ok ? "{\"ok\":true,\"uninstallAuthorized\":true}" : "{\"ok\":false,\"error\":\"Uninstall prep failed\"}";
+            }
+            // RESET_ACCOUNTABILITY: unlocks accountability so user can reconfigure email/PIN cleanly
+            cfg.accountability.emailVerified = false;
+            cfg.accountability.partnerPinHashHex.clear();
+            cfg.accountability.partnerPinSaltHex.clear();
+            cfg.accountability.mode = "email";
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["resetDone"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
         if (cmd == "GET_EVENTS") {
             json::Object resp;
             resp["ok"] = true;
@@ -705,7 +812,31 @@ private:
             std::string label = req.Get("label").AsString(actionType);
             const auto& payload = req.Get("payload");
 
-            if (!IsStrictAccountabilityConfigured(cfg)) {
+            // Allow updating sender email (smtpUsername) and/or App Password when the partner
+            // email itself is IDENTICAL and TEST_EMAIL just succeeded to that exact partner!
+            // Eliminates Family Link / revoked App Password deadlocks WITHOUT weakening partner control.
+            bool isVerifiedSamePartnerSenderRotation = false;
+            std::string oldSenderEmail;
+            if (actionType == "CHANGE_ACCOUNTABILITY") {
+                std::string newMode = payload.Get("mode").AsString();
+                std::string pEmail = NormalizeEmail(payload.Get("partnerEmail").AsString());
+                std::string curPartner = NormalizeEmail(cfg.accountability.partnerEmail);
+                std::string sUser = NormalizeEmail(payload.Get("smtpUsername").AsString());
+                std::string newPass = payload.Get("smtpPasswordPlain").AsString();
+                if ((newMode == "email" || newMode == "email_and_delay") &&
+                    newMode == cfg.accountability.mode &&
+                    !curPartner.empty() && pEmail == curPartner &&
+                    !sUser.empty() && !newPass.empty()) {
+                    std::lock_guard lk(verifiedMu_);
+                    if (NormalizeEmail(lastVerifiedPartnerEmail_) == pEmail &&
+                        NormalizeEmail(lastVerifiedSmtpUser_) == sUser) {
+                        isVerifiedSamePartnerSenderRotation = true;
+                        oldSenderEmail = cfg.accountability.smtpUsername;
+                    }
+                }
+            }
+
+            if (!IsStrictAccountabilityConfigured(cfg) || isVerifiedSamePartnerSenderRotation) {
                 bool isUninstall = false;
                 std::string err;
                 if (!ApplyScopedLoosenMutation(cfg, actionType, payload, isUninstall, err)) {
@@ -714,7 +845,45 @@ private:
                     resp["error"] = err;
                     return json::Dump(json::Value(std::move(resp)), 0);
                 }
-                if (!isUninstall) updateCfg_(cfg, true);
+                if (!isUninstall) {
+                    // Auto-issue a one-time offline recovery code to partner when email becomes verified and none exists yet!
+                    std::string issuedRecovery;
+                    if (actionType == "CHANGE_ACCOUNTABILITY" &&
+                        cfg.accountability.emailVerified &&
+                        !cfg.accountability.partnerEmail.empty() &&
+                        cfg.accountability.recoveryCodeHashHex.empty()) {
+                        issuedRecovery = accountability::AccountabilityManager::AssignNewRecoveryCode(cfg.accountability);
+                    }
+                    updateCfg_(cfg, true);
+
+                    if (isVerifiedSamePartnerSenderRotation || !issuedRecovery.empty()) {
+                        auto notifyCfg = cfg;
+                        std::string oldS = oldSenderEmail;
+                        std::thread([notifyCfg, oldS, issuedRecovery]() mutable {
+                            smtp::EmailRequest mail;
+                            mail.smtpHost = notifyCfg.accountability.smtpHost;
+                            mail.smtpPort = notifyCfg.accountability.smtpPort;
+                            mail.username = notifyCfg.accountability.smtpUsername;
+                            mail.password = crypto::DpapiUnprotectString(notifyCfg.accountability.smtpPasswordEncB64);
+                            mail.useTls = notifyCfg.accountability.smtpUseTls;
+                            mail.fromEmail = notifyCfg.accountability.smtpUsername;
+                            mail.toEmail = notifyCfg.accountability.partnerEmail;
+                            mail.subjectUtf8 = "قَيد (Qayd) — تحديث بريد الإرسال ورمز الطوارئ";
+                            mail.bodyUtf8 = "السلام عليكم،\n\n";
+                            if (!oldS.empty() && NormalizeEmail(oldS) != NormalizeEmail(notifyCfg.accountability.smtpUsername)) {
+                                mail.bodyUtf8 += "تم تحديث بريد الإرسال الخاص ببرنامج قَيد إلى: " +
+                                                 notifyCfg.accountability.smtpUsername +
+                                                 "\n(بريد شريك الأمان المستلِم لم يتغير).\n\n";
+                            }
+                            if (!issuedRecovery.empty()) {
+                                mail.bodyUtf8 += "رمز الطوارئ السري لمرة واحدة (احفظه لديك فقط لحالات تعطل البريد أو الإنترنت):\n" +
+                                                 issuedRecovery + "\n\n";
+                                SecureZeroMemory(issuedRecovery.data(), issuedRecovery.size());
+                            }
+                            smtp::SendEmail(mail);
+                        }).detach();
+                    }
+                }
                 json::Object resp;
                 resp["ok"] = true;
                 resp["appliedImmediately"] = true;

@@ -321,6 +321,7 @@ qayd::json::Object BuildStatus() {
     st["accountabilityMode"] = cfg.accountability.mode;
     st["partnerPinSet"] = !cfg.accountability.partnerPinHashHex.empty();
     st["partnerEmailSet"] = !cfg.accountability.partnerEmail.empty();
+    st["recoveryCodeSet"] = !cfg.accountability.recoveryCodeHashHex.empty();
     st["partnerName"] = cfg.accountability.partnerName;
     uint64_t nowEp = qayd::accountability::AccountabilityManager::NowEpochSec();
     uint64_t instEp = ReadInstallEpoch();
@@ -333,7 +334,7 @@ qayd::json::Object BuildStatus() {
     st["adultDomainCount"] = static_cast<int64_t>(g_dnsProxy.GetBlockedDomainCount());
     st["recentEventCount"] = static_cast<int64_t>(g_eventLog.Count());
     uint64_t hbAge = g_httpServer.GetLastHeartbeatAgeMs();
-    st["extensionAlive"] = (hbAge <= 45000ULL);
+    st["extensionAlive"] = (hbAge <= 18000ULL);
     st["extensionHeartbeatAgeMs"] = (hbAge == UINT64_MAX) ? static_cast<int64_t>(-1) : static_cast<int64_t>(hbAge);
     uint64_t graceUntil = g_pipeServerPtr ? g_pipeServerPtr->GetExtReinstallUntilEpoch() : 0;
     st["extReinstallGraceActive"] = (graceUntil > 0 && nowEp < graceUntil);

@@ -51,6 +51,8 @@ struct AccountabilityConfig {
     std::string partnerSecretEncB64; // DPAPI-protected master secret for offline/email HMAC codes
     std::string partnerPinSaltHex;   // Random salt for Partner secret PIN
     std::string partnerPinHashHex;   // SHA-256(salt + ":" + pin)
+    std::string recoveryCodeSaltHex; // Random salt for one-time offline Partner Recovery Code
+    std::string recoveryCodeHashHex; // SHA-256(salt + ":" + UPPER(cleanRecoveryCode))
 };
 
 struct ShieldConfig {
@@ -67,6 +69,7 @@ struct ShieldConfig {
     bool focusModeForceEnabled = false;
     int focusDefaultMinutes = 60;         // Default Deep Focus duration: 1 hour (60 mins)
     uint64_t focusActiveUntilEpoch = 0;   // Epoch seconds when forced Deep Focus ends (0 = indefinite legacy)
+    uint64_t focusUndoUntilEpoch = 0;     // 15-second accidental-click undo window after enabling Deep Focus
     bool enforceExtensionLock = false;
     bool disableIncognito = true;
     bool blockYouTubeShorts = false;

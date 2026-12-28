@@ -179,10 +179,19 @@ bool IsAllowedBrowser(const std::string& procLower, const qayd::model::ShieldCon
 
 bool IsSystemEssentialProcess(const std::string& procLower) {
     static const std::set<std::string> kEssentials = {
+        // Core Windows Shell & Qayd
         "explorer.exe", "shellexperiencehost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
         "lockapp.exe", "dwm.exe", "csrss.exe", "winlogon.exe", "taskhostw.exe",
         "qaydui.exe", "qaydagent.exe", "qaydservice.exe", "qaydguard.exe",
-        "applicationframehost.exe", "systemsettings.exe", "textinputhost.exe", "ctfmon.exe"
+        "applicationframehost.exe", "systemsettings.exe", "textinputhost.exe", "ctfmon.exe",
+        // Built-in Microsoft Store / System utilities (live in C:\Program Files\WindowsApps\)
+        "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe",
+        "notepad.exe", "calculatorapp.exe", "calc.exe", "mspaint.exe",
+        "photos.exe", "photosapp.exe", "microsoft.photos.exe",
+        "windowsterminal.exe", "windowscamera.exe", "mediaplayer.exe",
+        "soundrec.exe", "time.exe", "clock.exe", "alarms.exe",
+        "microsoft.notes.exe", "stickynotes.exe", "quickassist.exe",
+        "taskmgr.exe", "mmc.exe", "control.exe", "ms-teams.exe", "phoneexperiencehost.exe"
     };
     return kEssentials.count(procLower) > 0;
 }
@@ -351,7 +360,7 @@ void EnforceRunningProcesses(const qayd::model::ShieldConfig& cfg) {
                     s_chromiumFirstSeenTick = 0;
                 } else if (s_chromiumFirstSeenTick == 0) {
                     s_chromiumFirstSeenTick = GetTickCount64();
-                } else if ((GetTickCount64() - s_chromiumFirstSeenTick) > 12000ULL) {
+                } else if ((GetTickCount64() - s_chromiumFirstSeenTick) > 8000ULL) {
                     shouldTerminate = true;
                     reason = "إضافة الحماية في المتصفح معطّلة أو محذوفة";
                     detail = procName + " — أعد تفعيل إضافة قَيد من صفحة الإضافات";

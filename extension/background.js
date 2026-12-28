@@ -274,7 +274,19 @@ async function sendHeartbeat() {
   try {
     const tok = await loadAuthToken();
     const headers = tok ? { "X-Qayd-Token": tok } : {};
-    await fetch(`${LOCAL_API}/api/v1/extension/heartbeat`, { method: "POST", headers, cache: "no-store" });
+    const resp = await fetch(`${LOCAL_API}/api/v1/extension/heartbeat`, { method: "POST", headers, cache: "no-store" });
+    if (resp.status === 403) {
+      // Token may have been regenerated on update/reinstall — reload ext_token.json once!
+      extAuthToken = "";
+      const fresh = await loadAuthToken();
+      if (fresh) {
+        await fetch(`${LOCAL_API}/api/v1/extension/heartbeat`, {
+          method: "POST",
+          headers: { "X-Qayd-Token": fresh },
+          cache: "no-store"
+        });
+      }
+    }
   } catch {}
 }
 chrome.alarms.create("qaydKeepAlive", { periodInMinutes: 0.5 });
@@ -287,5 +299,5 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.runtime.onStartup.addListener(() => { sendHeartbeat(); syncRulesFromService(); });
 chrome.runtime.onInstalled.addListener(() => { sendHeartbeat(); syncRulesFromService(); });
 chrome.tabs.onActivated.addListener(() => { sendHeartbeat(); });
-setInterval(sendHeartbeat, 10000);
+setInterval(sendHeartbeat, 5000);
 sendHeartbeat();

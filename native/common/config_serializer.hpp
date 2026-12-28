@@ -25,6 +25,7 @@ inline json::Value SerializeConfig(const model::ShieldConfig& cfg) {
     root["focusModeForceEnabled"] = cfg.focusModeForceEnabled;
     root["focusDefaultMinutes"] = cfg.focusDefaultMinutes;
     root["focusActiveUntilEpoch"] = static_cast<int64_t>(cfg.focusActiveUntilEpoch);
+    root["focusUndoUntilEpoch"] = static_cast<int64_t>(cfg.focusUndoUntilEpoch);
     root["enforceExtensionLock"] = cfg.enforceExtensionLock;
     root["disableIncognito"] = cfg.disableIncognito;
     root["blockYouTubeShorts"] = cfg.blockYouTubeShorts;
@@ -99,6 +100,8 @@ inline json::Value SerializeConfig(const model::ShieldConfig& cfg) {
     acc["partnerSecretEncB64"] = cfg.accountability.partnerSecretEncB64;
     acc["partnerPinSaltHex"] = cfg.accountability.partnerPinSaltHex;
     acc["partnerPinHashHex"] = cfg.accountability.partnerPinHashHex;
+    acc["recoveryCodeSaltHex"] = cfg.accountability.recoveryCodeSaltHex;
+    acc["recoveryCodeHashHex"] = cfg.accountability.recoveryCodeHashHex;
     root["accountability"] = json::Value(std::move(acc));
 
     return json::Value(std::move(root));
@@ -143,6 +146,8 @@ inline bool DeserializeConfig(const std::string& jsonText, model::ShieldConfig& 
     {
         int64_t ep = root.Get("focusActiveUntilEpoch").AsInt(0);
         cfg.focusActiveUntilEpoch = (ep > 0) ? static_cast<uint64_t>(ep) : 0ULL;
+        int64_t uep = root.Get("focusUndoUntilEpoch").AsInt(0);
+        cfg.focusUndoUntilEpoch = (uep > 0) ? static_cast<uint64_t>(uep) : 0ULL;
     }
     cfg.enforceExtensionLock = readBool("enforceExtensionLock", false);
     cfg.disableIncognito = readBool("disableIncognito", true);
@@ -226,6 +231,8 @@ inline bool DeserializeConfig(const std::string& jsonText, model::ShieldConfig& 
         cfg.accountability.partnerSecretEncB64 = acc.Get("partnerSecretEncB64").AsString();
         cfg.accountability.partnerPinSaltHex = acc.Get("partnerPinSaltHex").AsString();
         cfg.accountability.partnerPinHashHex = acc.Get("partnerPinHashHex").AsString();
+        cfg.accountability.recoveryCodeSaltHex = acc.Get("recoveryCodeSaltHex").AsString();
+        cfg.accountability.recoveryCodeHashHex = acc.Get("recoveryCodeHashHex").AsString();
     }
 
     return true;

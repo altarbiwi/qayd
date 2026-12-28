@@ -314,7 +314,7 @@ public partial class MainWindow : Window
         using (var arp = Registry.LocalMachine.CreateSubKey(ArpKey))
         {
             arp?.SetValue("DisplayName", "قَيد — Qayd");
-            arp?.SetValue("DisplayVersion", "2.6.0");
+            arp?.SetValue("DisplayVersion", "2.7.0");
             arp?.SetValue("Publisher", "Qayd Open Source");
             arp?.SetValue("InstallLocation", InstallDir);
             arp?.SetValue("DisplayIcon", Path.Combine(InstallDir, "QaydUI.exe"));

@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Qayd-Setup</AssemblyName>
     <RootNamespace>QaydSetup</RootNamespace>
-    <Version>2.6.0</Version>
+    <Version>2.7.0</Version>
     <Product>قَيد — Qayd</Product>
     <Company>Qayd Open Source</Company>
     <Description>مثبّت برنامج قَيد للحماية والتركيز على ويندوز</Description>

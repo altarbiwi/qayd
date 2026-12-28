@@ -190,7 +190,7 @@ private:
             }
         } else if (req.rfind("GET /api/v1/extension/status", 0) == 0) {
             uint64_t age = GetLastHeartbeatAgeMs();
-            bool alive = (age <= 45000ULL);
+            bool alive = (age <= 18000ULL);
             body = "{\"alive\":" + std::string(alive ? "true" : "false") +
                    ",\"ageMs\":" + std::to_string(age == UINT64_MAX ? -1LL : static_cast<int64_t>(age)) + "}";
         } else if (req.rfind("POST /api/v1/extension/event", 0) == 0) {
