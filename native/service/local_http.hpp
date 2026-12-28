@@ -143,7 +143,9 @@ private:
 
         std::string body = "{}";
         if (req.rfind("GET /api/v1/extension/rules", 0) == 0) {
-            lastHeartbeatTickMs_.store(GetTickCount64());
+            if (req.find("hb=1") != std::string::npos) {
+                lastHeartbeatTickMs_.store(GetTickCount64());
+            }
             body = BuildRulesJson();
         } else if (req.rfind("POST /api/v1/extension/heartbeat", 0) == 0) {
             lastHeartbeatTickMs_.store(GetTickCount64());

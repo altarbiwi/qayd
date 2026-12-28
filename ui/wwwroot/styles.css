@@ -674,6 +674,7 @@ html[data-theme="light"] .shield-ring svg { color: #065f46; }
   position: absolute;
   inset: 0;
   border-radius: 999px;
+  overflow: hidden;
   background: rgba(255, 255, 255, 0.14);
   border: 1px solid rgba(255, 255, 255, 0.25);
   box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.22);
@@ -688,10 +689,27 @@ html[data-theme="light"] .shield-ring svg { color: #065f46; }
   border-radius: 999px;
   background: linear-gradient(145deg, #ffffff 0%, #e2e8f0 100%);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28), inset 0 1px 1px #fff;
-  transition: transform 0.42s var(--spring-bounce), width 0.25s ease;
+  transform: translateX(0);
+  transition: transform 0.38s var(--spring-bounce), width 0.22s ease;
 }
 .liquid-switch.lg span::before { width: 30px; height: 30px; }
-.liquid-switch:active span::before { width: 30px; }
+/* Press stretch strictly inward (never overflows the left or right pill border!) */
+.liquid-switch:active input:not(:checked) + span::before {
+  width: 28px;
+  transform: translateX(0);
+}
+.liquid-switch:active input:checked + span::before {
+  width: 28px;
+  transform: translateX(-18px);
+}
+.liquid-switch.lg:active input:not(:checked) + span::before {
+  width: 34px;
+  transform: translateX(0);
+}
+.liquid-switch.lg:active input:checked + span::before {
+  width: 34px;
+  transform: translateX(-22px);
+}
 .liquid-switch input:checked + span {
   background: linear-gradient(135deg, #10b981, #0ea5e9);
   border-color: rgba(255, 255, 255, 0.42);

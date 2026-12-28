@@ -24,7 +24,7 @@ let cachedRules = {
 
 async function syncRulesFromService() {
   try {
-    const resp = await fetch(`${LOCAL_API}/api/v1/extension/rules`, {
+    const resp = await fetch(`${LOCAL_API}/api/v1/extension/rules?hb=1`, {
       method: "GET",
       cache: "no-store"
     });
@@ -117,8 +117,11 @@ function checkUrlViolation(urlStr) {
       const tbm = (q.get("tbm") || "").toLowerCase();
       const udm = (q.get("udm") || "").toLowerCase();
       const iax = (q.get("iax") || "").toLowerCase();
-      if ((host.includes("google.") && (tbm === "isch" || tbm === "vid" || udm === "2" || udm === "7" || pathLower === "/imghp" || pathLower === "/videohp")) ||
-          (host.includes("bing.com") && (pathLower.startsWith("/images/search") || pathLower.startsWith("/videos/search"))) ||
+      if ((host.includes("google.") && (
+            tbm === "isch" || tbm === "vid" ||
+            udm === "2" || udm === "7" || udm === "39" || udm === "36" || udm === "4" ||
+            pathLower === "/imghp" || pathLower === "/videohp" || pathLower.startsWith("/shortvideos"))) ||
+          (host.includes("bing.com") && (pathLower.startsWith("/images/search") || pathLower.startsWith("/videos/search") || pathLower.startsWith("/videos/riverview"))) ||
           (host.includes("duckduckgo.com") && (iax === "images" || iax === "videos")) ||
           ((host.startsWith("images.search.yahoo.") || host.startsWith("video.search.yahoo."))) ||
           (host.includes("yandex.") && (pathLower.startsWith("/images") || pathLower.startsWith("/video")))) {

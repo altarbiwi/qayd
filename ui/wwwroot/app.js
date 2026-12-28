@@ -25,7 +25,7 @@
     updateInfo: null,
     updatePollingTimer: null,
     status: {
-      appVersion: "2.2.0",
+      appVersion: "2.3.0",
       protectionEnabled: true,
       dnsProxyRunning: false,
       extensionAlive: false,
@@ -701,12 +701,12 @@
   }
 
   // --- Wire Protection Toggles (ZERO Optimistic Off State!) ---
-  function bindProtectionToggle(id, field, label) {
+  function bindProtectionToggle(id, field, label, extraNote = "") {
     const el = document.getElementById(id);
     el.addEventListener("change", () => {
       const wantOn = el.checked;
       if (wantOn) {
-        tighten("SET_BOOL_TRUE", { field }, `تم تفعيل ${label} ✓`);
+        tighten("SET_BOOL_TRUE", { field }, `تم تفعيل ${label} ✓${extraNote ? " — " + extraNote : ""}`);
       } else {
         // Immediately revert switch visually so it reflects real active protection!
         el.checked = true;
@@ -718,8 +718,8 @@
   bindProtectionToggle("swAdult", "blockAdultSites", "تصفية المحتوى الإباحي");
   bindProtectionToggle("swSafeGoogle", "enforceSafeSearch", "البحث الآمن في Google و Bing");
   bindProtectionToggle("swSafeYouTube", "enforceYouTubeSafeSearch", "البحث الآمن في YouTube");
-  bindProtectionToggle("swIncognito", "disableIncognito", "منع التصفح الخفي");
-  bindProtectionToggle("swExtLock", "enforceExtensionLock", "قفل إضافة كروم ومنع حذفها");
+  bindProtectionToggle("swIncognito", "disableIncognito", "منع التصفح الخفي", "أُغلقت الحماية الفورية؛ أعد تشغيل المتصفح لإخفاء الخيار نهائياً");
+  bindProtectionToggle("swExtLock", "enforceExtensionLock", "قفل إضافة المتصفح ومنع حذفها", "أعد تشغيل المتصفح لتفعيل القفل الكامل لصفحة الإضافات");
   bindProtectionToggle("swBrowsers", "blockUnsupportedBrowsers", "منع المتصفحات غير المدعومة");
   bindProtectionToggle("swStrict", "strictTamperLock", "الحماية القصوى من الحذف");
   bindProtectionToggle("swShorts", "blockYouTubeShorts", "حظر YouTube Shorts");

@@ -112,7 +112,27 @@ public:
         DWORD timeoutMs = 1000;
         setsockopt(udpSock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 
-        worker_ = std::thread(&DnsProxy::RunUdpLoop, this);
+        worker_ = std::thread(&DnsProxy::RunUdpLoop, this, udpSock_);
+
+        // Also listen on IPv6 loopback [::1]:53 so IPv6-enabled Wi-Fi adapters are filtered identically!
+        udpSock6_ = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        if (udpSock6_ != INVALID_SOCKET) {
+            int reuse6 = 1;
+            setsockopt(udpSock6_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse6), sizeof(reuse6));
+            int v6only = 1;
+            setsockopt(udpSock6_, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+            sockaddr_in6 addr6{};
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_port = htons(53);
+            addr6.sin6_addr = in6addr_loopback;
+            if (bind(udpSock6_, reinterpret_cast<sockaddr*>(&addr6), sizeof(addr6)) == SOCKET_ERROR) {
+                closesocket(udpSock6_);
+                udpSock6_ = INVALID_SOCKET;
+            } else {
+                setsockopt(udpSock6_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+                worker6_ = std::thread(&DnsProxy::RunUdpLoop, this, udpSock6_);
+            }
+        }
         return true;
     }
 
@@ -122,8 +142,15 @@ public:
             closesocket(udpSock_);
             udpSock_ = INVALID_SOCKET;
         }
+        if (udpSock6_ != INVALID_SOCKET) {
+            closesocket(udpSock6_);
+            udpSock6_ = INVALID_SOCKET;
+        }
         if (worker_.joinable()) {
             worker_.join();
+        }
+        if (worker6_.joinable()) {
+            worker6_.join();
         }
         WSACleanup();
     }
@@ -135,7 +162,9 @@ private:
     std::atomic<bool> running_{ false };
     std::atomic<uint64_t> blockedCount_{ 0 };
     SOCKET udpSock_ = INVALID_SOCKET;
+    SOCKET udpSock6_ = INVALID_SOCKET;
     std::thread worker_;
+    std::thread worker6_;
     std::shared_mutex mu_;
     model::ShieldConfig cfg_;
     std::unordered_set<std::string> blockedSet_;
@@ -362,7 +391,7 @@ private:
         return 0;
     }
 
-    void HandlePacket(std::vector<uint8_t> req, sockaddr_in clientAddr, int clientLen) {
+    void HandlePacket(std::vector<uint8_t> req, SOCKET replySock, sockaddr_storage clientAddr, int clientLen) {
         if (req.size() < 17) return;
         std::string qname;
         size_t qEnd = 0;
@@ -418,21 +447,21 @@ private:
         }
 
         if (!resp.empty()) {
-            sendto(udpSock_, reinterpret_cast<const char*>(resp.data()), static_cast<int>(resp.size()), 0,
+            sendto(replySock, reinterpret_cast<const char*>(resp.data()), static_cast<int>(resp.size()), 0,
                    reinterpret_cast<sockaddr*>(&clientAddr), clientLen);
         }
     }
 
-    void RunUdpLoop() {
+    void RunUdpLoop(SOCKET listenSock) {
         uint8_t buf[2048];
         while (running_) {
-            sockaddr_in clientAddr{};
+            sockaddr_storage clientAddr{};
             int clientLen = sizeof(clientAddr);
-            int n = recvfrom(udpSock_, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+            int n = recvfrom(listenSock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
                              reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
             if (n <= 0) continue;
             std::vector<uint8_t> pkt(buf, buf + n);
-            std::thread(&DnsProxy::HandlePacket, this, std::move(pkt), clientAddr, clientLen).detach();
+            std::thread(&DnsProxy::HandlePacket, this, std::move(pkt), listenSock, clientAddr, clientLen).detach();
         }
     }
 };

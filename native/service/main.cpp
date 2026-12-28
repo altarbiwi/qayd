@@ -372,6 +372,18 @@ void RunCoreLoop(bool isService) {
         &g_updater);
     pipeServer.Start();
 
+    // Background blocklist bootstrap: auto-download full ~60k adult hosts list if only starter 22 exist
+    std::thread([]() {
+        Sleep(8000);
+        size_t cur = g_dnsProxy.GetBlockedDomainCount();
+        if (cur < 500) {
+            auto res = qayd::blocklist::UpdateAdultBlocklist(kAdultListPath);
+            if (res.ok) {
+                g_dnsProxy.UpdateConfig(GetConfigCopy(), kAdultListPath);
+            }
+        }
+    }).detach();
+
     // Background update checker: checks once 15s after boot, then every 12 hours (NEVER auto-installs!)
     std::thread([]() {
         Sleep(15000);

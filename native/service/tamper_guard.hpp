@@ -219,6 +219,63 @@ inline void EnforceLocalDnsOnAdapters(bool enable) {
     }
     RegCloseKey(hIfaces);
 
+    // 2. Also handle IPv6 DNS interfaces (prevents ISP IPv6 DNS from bypassing 127.0.0.1:53!)
+    HKEY hIfaces6 = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces",
+                      0, KEY_READ, &hIfaces6) == ERROR_SUCCESS) {
+        idx = 0;
+        while (true) {
+            DWORD nameLen = 256;
+            LONG rc = RegEnumKeyExW(hIfaces6, idx++, subName, &nameLen, nullptr, nullptr, nullptr, nullptr);
+            if (rc != ERROR_SUCCESS) break;
+            HKEY hSub6 = nullptr;
+            if (RegOpenKeyExW(hIfaces6, subName, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hSub6) == ERROR_SUCCESS) {
+                wchar_t curNs6[512]{};
+                DWORD curSize6 = sizeof(curNs6);
+                DWORD type6 = 0;
+                bool hasNs6 = (RegQueryValueExW(hSub6, L"NameServer", nullptr, &type6,
+                                                reinterpret_cast<LPBYTE>(curNs6), &curSize6) == ERROR_SUCCESS &&
+                               wcslen(curNs6) > 0);
+                wchar_t dhcpNs6[512]{};
+                DWORD dhcpSize6 = sizeof(dhcpNs6);
+                bool hasDhcpNs6 = (RegQueryValueExW(hSub6, L"Dhcpv6NameServer", nullptr, &type6,
+                                                    reinterpret_cast<LPBYTE>(dhcpNs6), &dhcpSize6) == ERROR_SUCCESS &&
+                                   wcslen(dhcpNs6) > 0);
+                if (enable) {
+                    if ((hasNs6 || hasDhcpNs6) && wcscmp(curNs6, L"::1") != 0) {
+                        wchar_t backup6[512]{};
+                        DWORD bSize6 = sizeof(backup6);
+                        if (RegQueryValueExW(hSub6, L"QaydOrigNS6", nullptr, &type6,
+                                             reinterpret_cast<LPBYTE>(backup6), &bSize6) != ERROR_SUCCESS) {
+                            RegSetValueExW(hSub6, L"QaydOrigNS6", 0, REG_SZ,
+                                           reinterpret_cast<const BYTE*>(curNs6),
+                                           static_cast<DWORD>((wcslen(curNs6) + 1) * sizeof(wchar_t)));
+                        }
+                        const wchar_t* loop6 = L"::1";
+                        RegSetValueExW(hSub6, L"NameServer", 0, REG_SZ,
+                                       reinterpret_cast<const BYTE*>(loop6),
+                                       static_cast<DWORD>((wcslen(loop6) + 1) * sizeof(wchar_t)));
+                        changed = true;
+                    }
+                } else {
+                    wchar_t backup6[512]{};
+                    DWORD bSize6 = sizeof(backup6);
+                    if (RegQueryValueExW(hSub6, L"QaydOrigNS6", nullptr, &type6,
+                                         reinterpret_cast<LPBYTE>(backup6), &bSize6) == ERROR_SUCCESS) {
+                        RegSetValueExW(hSub6, L"NameServer", 0, REG_SZ,
+                                       reinterpret_cast<const BYTE*>(backup6),
+                                       static_cast<DWORD>((wcslen(backup6) + 1) * sizeof(wchar_t)));
+                        RegDeleteValueW(hSub6, L"QaydOrigNS6");
+                        changed = true;
+                    }
+                }
+                RegCloseKey(hSub6);
+            }
+        }
+        RegCloseKey(hIfaces6);
+    }
+
     if (changed) {
         // Notify DNS client & flush cache silently
         STARTUPINFOW si{};

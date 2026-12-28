@@ -287,15 +287,20 @@ inline void EnforceBrowserPolicies(bool blockDoH, bool enforceSafeSearch, bool d
         if (lockExtensionUi) {
             SetPolicyString(blocklistKey.c_str(), L"1", L"chrome://extensions");
             SetPolicyString(blocklistKey.c_str(), L"2", L"chrome://extensions/*");
-            SetPolicyString(blocklistKey.c_str(), L"3", L"chrome://settings/extensions");
-            SetPolicyString(blocklistKey.c_str(), L"4", L"edge://extensions");
-            SetPolicyString(blocklistKey.c_str(), L"5", L"edge://extensions/*");
-            SetPolicyString(blocklistKey.c_str(), L"6", L"chrome://policy");
-            SetPolicyString(blocklistKey.c_str(), L"7", L"edge://policy");
-            SetPolicyString(blocklistKey.c_str(), L"8", L"brave://extensions");
-            SetPolicyString(blocklistKey.c_str(), L"9", L"brave://extensions/*");
-            SetPolicyString(blocklistKey.c_str(), L"10", L"vivaldi://extensions");
-            SetPolicyString(blocklistKey.c_str(), L"11", L"opera://extensions");
+            SetPolicyString(blocklistKey.c_str(), L"3", L"chrome://extensions*");
+            SetPolicyString(blocklistKey.c_str(), L"4", L"chrome://settings/extensions");
+            SetPolicyString(blocklistKey.c_str(), L"5", L"chrome://settings/extensions*");
+            SetPolicyString(blocklistKey.c_str(), L"6", L"edge://extensions");
+            SetPolicyString(blocklistKey.c_str(), L"7", L"edge://extensions/*");
+            SetPolicyString(blocklistKey.c_str(), L"8", L"edge://extensions*");
+            SetPolicyString(blocklistKey.c_str(), L"9", L"chrome://policy");
+            SetPolicyString(blocklistKey.c_str(), L"10", L"edge://policy");
+            SetPolicyString(blocklistKey.c_str(), L"11", L"brave://extensions");
+            SetPolicyString(blocklistKey.c_str(), L"12", L"brave://extensions*");
+            SetPolicyString(blocklistKey.c_str(), L"13", L"vivaldi://extensions");
+            SetPolicyString(blocklistKey.c_str(), L"14", L"vivaldi://extensions*");
+            SetPolicyString(blocklistKey.c_str(), L"15", L"opera://extensions");
+            SetPolicyString(blocklistKey.c_str(), L"16", L"opera://extensions*");
         } else {
             DeletePolicySubkey(blocklistKey.c_str());
         }

@@ -94,9 +94,38 @@
     }
 
     if (blockImageVideoSearch) {
+      const qs = new URLSearchParams(window.location.search);
+      const tbm = (qs.get("tbm") || "").toLowerCase();
+      const udm = (qs.get("udm") || "").toLowerCase();
+      const iax = (qs.get("iax") || "").toLowerCase();
+      if ((host.includes("google.") && (
+            tbm === "isch" || tbm === "vid" ||
+            udm === "2" || udm === "7" || udm === "39" || udm === "36" || udm === "4" ||
+            path === "/imghp" || path === "/videohp" || path.startsWith("/shortvideos"))) ||
+          (host.includes("bing.com") && (path.startsWith("/images/search") || path.startsWith("/videos/search") || path.startsWith("/videos/riverview"))) ||
+          (host.includes("duckduckgo.com") && (iax === "images" || iax === "videos")) ||
+          (host.startsWith("images.search.yahoo.") || host.startsWith("video.search.yahoo.")) ||
+          (host.includes("yandex.") && (path.startsWith("/images") || path.startsWith("/video")))) {
+        triggerBlock("blocked_image_video_search", host);
+        return;
+      }
+
       if (host.includes("google.")) {
-        document.querySelectorAll('a[href*="tbm=isch"], a[href*="tbm=vid"], a[href*="udm=2"], a[href*="udm=7"]').forEach((el) => {
-          el.style.display = "none";
+        document.querySelectorAll('a[href*="tbm=isch"], a[href*="tbm=vid"], a[href*="udm=2"], a[href*="udm=7"], a[href*="udm=39"], a[href*="udm=36"]').forEach((el) => {
+          const item = el.closest('div[role="listitem"], [jsname="xBNgKe"]') || el;
+          item.style.display = "none";
+        });
+        // Also hide tab links by visible label (Arabic/English Images, Videos, Short videos)
+        document.querySelectorAll('a[role="link"], div[role="tab"], a').forEach((el) => {
+          const txt = (el.textContent || "").trim();
+          if (txt === "صور" || txt === "Images" || txt === "فيديوهات" || txt === "Videos" ||
+              txt === "فيديوهات قصيرة" || txt === "Short videos") {
+            const href = (el.getAttribute("href") || "").toLowerCase();
+            if (href.includes("/search") || href.includes("udm=") || href.includes("tbm=")) {
+              const item = el.closest('div[role="listitem"], [role="tab"]') || el;
+              item.style.display = "none";
+            }
+          }
         });
       }
     }
@@ -169,4 +198,13 @@
 
   loadRules();
   setInterval(loadRules, 8000);
+  // Detect SPA pushState / tab switches (e.g. Google Search tabs without full reload)
+  let lastSeenHref = window.location.href;
+  setInterval(() => {
+    if (window.location.href !== lastSeenHref) {
+      lastSeenHref = window.location.href;
+      scanPageNow();
+    }
+  }, 400);
+  window.addEventListener("popstate", scanPageNow);
 })();

@@ -288,7 +288,7 @@ void EnforceRunningProcesses(const qayd::model::ShieldConfig& cfg) {
                 anyEnforcedChromiumRunning = true;
                 if (s_chromiumFirstSeenTick == 0) {
                     s_chromiumFirstSeenTick = GetTickCount64();
-                } else if (!extAlive && (GetTickCount64() - s_chromiumFirstSeenTick) > 45000ULL) {
+                } else if (!extAlive && (GetTickCount64() - s_chromiumFirstSeenTick) > 12000ULL) {
                     shouldTerminate = true;
                     reason = "إضافة الحماية في المتصفح معطّلة أو محذوفة";
                     detail = procName + " — أعد تفعيل إضافة قَيد أو تواصل مع شريك المساءلة";
@@ -363,6 +363,42 @@ void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldCon
     wchar_t titleBuf[1024]{};
     GetWindowTextW(hwnd, titleBuf, static_cast<int>(std::size(titleBuf)));
     std::string titleUtf8 = WideToUtf8(titleBuf);
+    std::string titleLower = qayd::model::ToLowerAscii(titleUtf8);
+
+    bool isBrowser = IsKnownBrowserExe(procLower);
+    // 2a. Instant Incognito / InPrivate window killer (works EVEN before browser restarts for policy!)
+    if (isBrowser && cfg.disableIncognito) {
+        if (titleLower.find("incognito") != std::string::npos ||
+            titleLower.find("inprivate") != std::string::npos ||
+            titleUtf8.find("تصفح متخف") != std::string::npos ||
+            titleUtf8.find("متخفي") != std::string::npos ||
+            titleUtf8.find("نافذة خاصة") != std::string::npos ||
+            titleLower.find("private browsing") != std::string::npos) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            ShowBlockOverlay("التصفح الخفي محظور", procName, cfg);
+            return;
+        }
+    }
+
+    // 2b. Instant Extensions / Policy page blocker (prevents deleting extension even before browser restart!)
+    if (isBrowser && cfg.enforceExtensionLock) {
+        if (titleLower.find("chrome://extensions") != std::string::npos ||
+            titleLower.find("edge://extensions") != std::string::npos ||
+            titleLower.find("brave://extensions") != std::string::npos ||
+            titleLower.find("opera://extensions") != std::string::npos ||
+            titleLower.find("vivaldi://extensions") != std::string::npos ||
+            titleLower.find("extensions - ") == 0 ||
+            titleUtf8.find("الإضافات - ") == 0 ||
+            titleUtf8 == "الإضافات" ||
+            titleLower == "extensions" ||
+            titleLower.find("policies - ") == 0 ||
+            titleUtf8.find("السياسات - ") == 0 ||
+            titleUtf8 == "السياسات") {
+            CloseBrowserTabOrMinimizeWindow(hwnd, true);
+            ShowBlockOverlay("صفحة الإضافات مقفلة", "أوقف قفل إضافة المتصفح عبر شريك الأمان أولاً", cfg);
+            return;
+        }
+    }
 
     // 3. UIA tree inspection for Address Bar URL + Focused/Visible text
     std::string detectedDomain;
@@ -392,8 +428,7 @@ void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldCon
             focusedElem->Release();
         }
 
-        // If browser, look for Edit controls (address bar) to extract current domain
-        bool isBrowser = IsKnownBrowserExe(procLower);
+        // If browser, look for Edit controls (address bar) to extract current domain & full URL
         if (isBrowser) {
             VARIANT varEdit;
             VariantInit(&varEdit);
@@ -405,7 +440,7 @@ void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldCon
                 if (SUCCEEDED(rootElem->FindAll(TreeScope_Descendants, cond, &edits)) && edits) {
                     int len = 0;
                     edits->get_Length(&len);
-                    for (int i = 0; i < std::min(len, 6); ++i) {
+                    for (int i = 0; i < std::min(len, 40); ++i) {
                         IUIAutomationElement* ed = nullptr;
                         if (SUCCEEDED(edits->GetElement(i, &ed)) && ed) {
                             IUIAutomationValuePattern* vp = nullptr;
@@ -431,15 +466,45 @@ void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldCon
         rootElem->Release();
     }
 
-    // 4. Evaluate Blocked Domains (in case browser used cached page or non-standard URL)
+    // 4. Evaluate Blocked Domains & Instant URL Rules
     std::string collectedLower = qayd::model::ToLowerAscii(collectedText);
-    if (cfg.blockImageVideoSearch && IsKnownBrowserExe(procLower)) {
+    if (isBrowser && cfg.enforceExtensionLock) {
+        if (collectedLower.find("://extensions") != std::string::npos ||
+            collectedLower.find("://policy") != std::string::npos ||
+            collectedLower.find("chrome://settings/extensions") != std::string::npos) {
+            CloseBrowserTabOrMinimizeWindow(hwnd, true);
+            ShowBlockOverlay("صفحة الإضافات مقفلة", procName, cfg);
+            return;
+        }
+    }
+
+    if (cfg.blockYouTubeShorts && isBrowser &&
+        collectedLower.find("youtube.com/shorts") != std::string::npos) {
+        CloseBrowserTabOrMinimizeWindow(hwnd, true);
+        ShowBlockOverlay("حظر YouTube Shorts", "youtube.com/shorts", cfg);
+        return;
+    }
+
+    if (cfg.blockInstagramReels && isBrowser &&
+        (collectedLower.find("instagram.com/reels") != std::string::npos ||
+         collectedLower.find("instagram.com/reel/") != std::string::npos)) {
+        CloseBrowserTabOrMinimizeWindow(hwnd, true);
+        ShowBlockOverlay("حظر Instagram Reels", "instagram.com/reels", cfg);
+        return;
+    }
+
+    if (cfg.blockImageVideoSearch && isBrowser) {
         if (collectedLower.find("tbm=isch") != std::string::npos ||
             collectedLower.find("tbm=vid") != std::string::npos ||
             collectedLower.find("udm=2") != std::string::npos ||
             collectedLower.find("udm=7") != std::string::npos ||
+            collectedLower.find("udm=39") != std::string::npos ||
+            collectedLower.find("udm=36") != std::string::npos ||
+            collectedLower.find("udm=4") != std::string::npos ||
+            collectedLower.find("/shortvideos") != std::string::npos ||
             collectedLower.find("/images/search") != std::string::npos ||
             collectedLower.find("/videos/search") != std::string::npos ||
+            collectedLower.find("/videos/riverview") != std::string::npos ||
             collectedLower.find("iax=images") != std::string::npos ||
             collectedLower.find("iax=videos") != std::string::npos) {
             CloseBrowserTabOrMinimizeWindow(hwnd, true);
