@@ -6,8 +6,8 @@
 
 namespace qayd::version {
 
-inline constexpr char kQaydVersion[] = "2.7.0";
-inline constexpr wchar_t kQaydVersionW[] = L"2.7.0";
+inline constexpr char kQaydVersion[] = "2.8.0";
+inline constexpr wchar_t kQaydVersionW[] = L"2.8.0";
 inline constexpr char kGitHubRepo[] = "altarbiwi/qayd";
 inline constexpr wchar_t kGitHubLatestApiPath[] = L"/repos/altarbiwi/qayd/releases/latest";
 inline constexpr char kAllowedDownloadPrefix[] = "https://github.com/altarbiwi/qayd/releases/download/";

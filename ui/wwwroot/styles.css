@@ -1102,6 +1102,36 @@ html[data-theme="light"] .shield-ring svg { color: #065f46; }
   box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
 }
 
+/* Privacy-First Diagnostics Modal */
+.diag-modal-card { width: min(520px, 100%); }
+.diag-list {
+  max-height: 310px;
+  overflow-y: auto;
+  padding-left: 4px;
+}
+.diag-badge {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.diag-badge.ok {
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--accent-2);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.diag-badge.warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+.diag-badge.err {
+  background: rgba(244, 63, 94, 0.16);
+  color: var(--danger);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+}
+
 .cards-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));

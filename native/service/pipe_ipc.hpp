@@ -32,6 +32,7 @@ public:
     using ConfigGetter = std::function<model::ShieldConfig()>;
     using ConfigUpdater = std::function<void(const model::ShieldConfig&, bool saveToDisk)>;
     using StatusGetter = std::function<json::Object()>;
+    using DiagnosticsGetter = std::function<json::Object()>;
     using UninstallPreparer = std::function<bool()>;
     using BlocklistReloader = std::function<size_t()>;
     using EventNotifier = std::function<void(const std::string& source, const std::string& reason, const std::string& detail)>;
@@ -44,7 +45,8 @@ public:
                UninstallPreparer prepareUninstall,
                BlocklistReloader reloadBlocklist,
                EventNotifier onEvent = nullptr,
-               updater::UpdateManager* updaterMgr = nullptr)
+               updater::UpdateManager* updaterMgr = nullptr,
+               DiagnosticsGetter getDiagnostics = nullptr)
         : acc_(acc),
           eventLog_(eventLog),
           getCfg_(std::move(getCfg)),
@@ -53,7 +55,8 @@ public:
           prepareUninstall_(std::move(prepareUninstall)),
           reloadBlocklist_(std::move(reloadBlocklist)),
           onEvent_(std::move(onEvent)),
-          updaterMgr_(updaterMgr) {}
+          updaterMgr_(updaterMgr),
+          getDiagnostics_(std::move(getDiagnostics)) {}
 
     ~PipeServer() { Stop(); }
 
@@ -82,6 +85,7 @@ private:
     BlocklistReloader reloadBlocklist_;
     EventNotifier onEvent_;
     updater::UpdateManager* updaterMgr_ = nullptr;
+    DiagnosticsGetter getDiagnostics_;
     std::atomic<bool> running_{ false };
     std::thread worker_;
     std::mutex verifiedMu_;
@@ -337,6 +341,16 @@ private:
             cfg.focusSchedules[idx].enabled = true;
             return true;
         }
+        if (op == "REMOVE_DISABLED_FOCUS") {
+            int idx = static_cast<int>(payload.Get("index").AsInt(-1));
+            if (idx < 0 || idx >= static_cast<int>(cfg.focusSchedules.size())) { outErr = "Invalid schedule"; return false; }
+            if (cfg.focusSchedules[idx].enabled) {
+                outErr = "لا يمكن حذف جدول تركيز مفعّل بدون موافقة شريك الأمان.";
+                return false;
+            }
+            cfg.focusSchedules.erase(cfg.focusSchedules.begin() + idx);
+            return true;
+        }
         outErr = "Unknown tighten op";
         return false;
     }
@@ -482,6 +496,16 @@ private:
         if (cmd == "GET_STATUS") {
             json::Object resp = getStatus_();
             resp["ok"] = true;
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        // Privacy-first local-only diagnostics (STRICTLY zero emails, passwords, tokens, keywords, domains, or usernames!)
+        if (cmd == "GET_DIAGNOSTICS") {
+            json::Object diag = getDiagnostics_ ? getDiagnostics_() : json::Object{};
+            diag["pendingRequestCount"] = static_cast<int64_t>(acc_.GetPendingList().size());
+            json::Object resp;
+            resp["ok"] = true;
+            resp["diagnostics"] = json::Value(std::move(diag));
             return json::Dump(json::Value(std::move(resp)), 0);
         }
 

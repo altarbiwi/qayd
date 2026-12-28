@@ -342,6 +342,96 @@ qayd::json::Object BuildStatus() {
     return st;
 }
 
+bool IsWindowsServiceRunning(const wchar_t* svcName) {
+    bool running = false;
+    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hScm) return false;
+    SC_HANDLE hSvc = OpenServiceW(hScm, svcName, SERVICE_QUERY_STATUS);
+    if (hSvc) {
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD bytes = 0;
+        if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO,
+                                 reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytes)) {
+            running = (ssp.dwCurrentState == SERVICE_RUNNING);
+        }
+        CloseServiceHandle(hSvc);
+    }
+    CloseServiceHandle(hScm);
+    return running;
+}
+
+bool IsExeRunning(const wchar_t* exeName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) { found = true; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+std::string ReadWindowsBuildSummary() {
+    HKEY hKey = nullptr;
+    std::string build = "unknown";
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                      0, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS) {
+        wchar_t buf[64]{};
+        DWORD sz = sizeof(buf), type = 0;
+        if (RegQueryValueExW(hKey, L"CurrentBuildNumber", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
+            std::string b;
+            for (wchar_t c : buf) { if (c == 0) break; if (c < 128) b.push_back(static_cast<char>(c)); }
+            int bn = 0;
+            try { bn = std::stoi(b); } catch (...) {}
+            build = (bn >= 22000 ? "Windows 11 (Build " : "Windows 10 (Build ") + b + ")";
+        }
+        RegCloseKey(hKey);
+    }
+    return build;
+}
+
+// Strict privacy allowlist: booleans, counts, and OS build ONLY.
+// NEVER includes emails, passwords, hashes, tokens, deviceId, keywords, domains, events, PC name, or username!
+qayd::json::Object BuildSafeDiagnostics() {
+    auto cfg = GetConfigCopy();
+    uint64_t hbAge = g_httpServer.GetLastHeartbeatAgeMs();
+    fs::path tokJson = fs::path(kInstallDir) / L"extension" / L"ext_token.json";
+
+    bool partnerConfigured = false;
+    if (cfg.accountability.mode == "time_delay") partnerConfigured = true;
+    else if (cfg.accountability.mode == "partner_pin") partnerConfigured = !cfg.accountability.partnerPinHashHex.empty();
+    else partnerConfigured = (!cfg.accountability.partnerEmail.empty() && cfg.accountability.emailVerified);
+
+    qayd::json::Object d;
+    d["appVersion"] = qayd::version::kQaydVersion;
+    d["osSummary"] = ReadWindowsBuildSummary();
+    d["arch"] = "x64";
+    d["serviceRunning"] = true;
+    d["guardRunning"] = IsWindowsServiceRunning(kGuardServiceName);
+    d["agentRunning"] = IsExeRunning(L"QaydAgent.exe");
+    d["dnsProxyRunning"] = g_dnsProxy.IsRunning();
+    d["localApiRunning"] = g_httpServer.IsRunning();
+    d["extTokenPresent"] = fs::exists(tokJson);
+    d["extAlive"] = (hbAge <= 18000ULL);
+    d["extHeartbeatAgeSec"] = (hbAge == UINT64_MAX) ? static_cast<int64_t>(-1) : static_cast<int64_t>(hbAge / 1000ULL);
+    d["adultDomainCount"] = static_cast<int64_t>(g_dnsProxy.GetBlockedDomainCount());
+    d["protectionEnabled"] = cfg.protectionEnabled;
+    d["strictTamperLock"] = cfg.strictTamperLock;
+    d["enforceExtensionLock"] = cfg.enforceExtensionLock;
+    d["disableIncognito"] = cfg.disableIncognito;
+    d["blockNewApps"] = cfg.blockNewApps;
+    d["accountabilityMode"] = cfg.accountability.mode;
+    d["partnerConfigured"] = partnerConfigured;
+    d["recoveryCodeSet"] = !cfg.accountability.recoveryCodeHashHex.empty();
+    return d;
+}
+
 void ReportServiceState(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint = 0) {
     if (!g_statusHandle) return;
     g_serviceStatus.dwCurrentState = state;
@@ -408,7 +498,8 @@ void RunCoreLoop(bool isService) {
             return g_dnsProxy.GetBlockedDomainCount();
         },
         HandleEventAndPartnerAlert,
-        &g_updater);
+        &g_updater,
+        BuildSafeDiagnostics);
     g_pipeServerPtr = &pipeServer;
     pipeServer.Start();
 

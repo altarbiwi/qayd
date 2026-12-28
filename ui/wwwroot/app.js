@@ -26,7 +26,7 @@
     updateInfo: null,
     updatePollingTimer: null,
     status: {
-      appVersion: "2.7.0",
+      appVersion: "2.8.0",
       protectionEnabled: true,
       dnsProxyRunning: false,
       extensionAlive: false,
@@ -703,7 +703,11 @@
         el.addEventListener("click", () => {
           const idx = +el.dataset.fsDel;
           const sched = state.cfg.focusSchedules[idx];
-          requestLoosen("REMOVE_FOCUS", `حذف جدول التركيز «${sched.name}»`, { index: idx });
+          if (!sched.enabled) {
+            tighten("REMOVE_DISABLED_FOCUS", { index: idx }, `تم حذف الجدول «${sched.name}» ✓`);
+          } else {
+            requestLoosen("REMOVE_FOCUS", `حذف جدول التركيز «${sched.name}»`, { index: idx });
+          }
         });
       });
     }
@@ -1456,6 +1460,99 @@
       return;
     }
     startUpdateProgressPolling();
+  });
+
+  // --- Privacy-First Local Diagnostics Tool ---
+  const diagModal = document.getElementById("diagModalBackdrop");
+  let lastDiagReportText = "";
+
+  function diagRowHtml(title, sub, statusKind, statusLabel) {
+    return `
+      <div class="list-row">
+        <div>
+          <strong>${escapeHtml(title)}</strong>
+          ${sub ? `<small>${escapeHtml(sub)}</small>` : ""}
+        </div>
+        <span class="diag-badge ${statusKind}">${escapeHtml(statusLabel)}</span>
+      </div>`;
+  }
+
+  async function runDiagnosticsModal() {
+    diagModal.classList.remove("hidden");
+    const rowsEl = document.getElementById("diagRows");
+    const subEl = document.getElementById("diagSubtitle");
+    subEl.textContent = "جاري فحص حالة الحماية محلياً...";
+    rowsEl.innerHTML = `<div class="empty-hint">جاري الفحص...</div>`;
+
+    if (!state.online) {
+      subEl.textContent = "وضع المعاينة — المحرك غير متصل";
+      rowsEl.innerHTML = diagRowHtml("الخدمة الأساسية (QaydService)", "تأكد من تثبيت قَيد عبر Qayd-Setup.exe", "err", "غير متصلة");
+      lastDiagReportText = "Qayd Diagnostics (anonymous)\nserviceRunning: false (offline preview)";
+      return;
+    }
+
+    const r = await pipeCall({ cmd: "GET_DIAGNOSTICS" });
+    if (!r || !r.ok || !r.diagnostics) {
+      subEl.textContent = "تعذّر قراءة بيانات التشخيص.";
+      rowsEl.innerHTML = diagRowHtml("قراءة التشخيص", "حدث خطأ محلي أثناء الاستعلام", "err", "فشل");
+      return;
+    }
+    const d = r.diagnostics;
+    subEl.textContent = `قَيد v${d.appVersion || "?"} · ${d.osSummary || "Windows"} · ${d.arch || "x64"}`;
+
+    const adultCount = d.adultDomainCount || 0;
+    const hbAge = (typeof d.extHeartbeatAgeSec === "number" && d.extHeartbeatAgeSec >= 0)
+      ? `آخر نبض قبل ${d.extHeartbeatAgeSec} ث`
+      : "لم يصل نبض من الإضافة بعد";
+
+    rowsEl.innerHTML = [
+      diagRowHtml("الخدمة الأساسية (QaydService)", "محرك الحماية المركزي", d.serviceRunning ? "ok" : "err", d.serviceRunning ? "يعمل ✓" : "متوقف"),
+      diagRowHtml("خدمة الحراسة (QaydGuard)", "المراقبة المزدوجة وإعادة التشغيل", d.guardRunning ? "ok" : "err", d.guardRunning ? "يعمل ✓" : "متوقف"),
+      diagRowHtml("وكيل النوافذ (QaydAgent)", "مراقبة البرامج والكلمات والتركيز", d.agentRunning ? "ok" : "err", d.agentRunning ? "يعمل ✓" : "متوقف"),
+      diagRowHtml("فلتر الـ DNS (المنفذ 53)", d.dnsProxyRunning ? "يُصفّي IPv4 و IPv6 محلياً" : "قد يكون المنفذ 53 مشغولاً ببرنامج آخر (Docker/VPN/AdGuard)", d.dnsProxyRunning ? "ok" : "err", d.dnsProxyRunning ? "يعمل ✓" : "متعارض"),
+      diagRowHtml("الواجهة المحلية للإضافة (48721)", "جسر التواصل مع المتصفح", d.localApiRunning ? "ok" : "err", d.localApiRunning ? "يعمل ✓" : "متوقف"),
+      diagRowHtml("ملف مصادقة الإضافة (ext_token.json)", "حماية ضد تزوير نبض الإضافة", d.extTokenPresent ? "ok" : "warn", d.extTokenPresent ? "موجود ✓" : "غير موجود"),
+      diagRowHtml("نبض إضافة المتصفح", hbAge, d.extAlive ? "ok" : (d.enforceExtensionLock ? "err" : "warn"), d.extAlive ? "متصلة ✓" : "غير متصلة"),
+      diagRowHtml("قاعدة المواقع الإباحية المحلية", `${adultCount.toLocaleString("en-US")} نطاق محظور محلياً`, adultCount >= 500 ? "ok" : "warn", adultCount >= 500 ? "محدّثة ✓" : "أولية"),
+      diagRowHtml("شريك الأمان", `الوضع: ${d.accountabilityMode || "email"}`, d.partnerConfigured ? "ok" : "warn", d.partnerConfigured ? "مربوط ✓" : "غير مكتمل"),
+      diagRowHtml("رمز الطوارئ الأوفلاين", "مُخزّن كـ Hash مقفول بـ SYSTEM فقط", d.recoveryCodeSet ? "ok" : "warn", d.recoveryCodeSet ? "جاهز ✓" : "غير مُنشأ")
+    ].join("");
+
+    // Strictly anonymous summary (zero emails, zero passwords, zero device ID, zero browsing/keywords!)
+    lastDiagReportText = [
+      "Qayd Anonymous Diagnostics Report",
+      "---------------------------------",
+      `version: ${d.appVersion}`,
+      `os: ${d.osSummary} (${d.arch})`,
+      `dpr: ${window.devicePixelRatio || 1}`,
+      `viewport: ${window.innerWidth}x${window.innerHeight}`,
+      `serviceRunning: ${!!d.serviceRunning}`,
+      `guardRunning: ${!!d.guardRunning}`,
+      `agentRunning: ${!!d.agentRunning}`,
+      `dnsProxyRunning: ${!!d.dnsProxyRunning}`,
+      `localApiRunning: ${!!d.localApiRunning}`,
+      `extTokenPresent: ${!!d.extTokenPresent}`,
+      `extAlive: ${!!d.extAlive} (ageSec=${d.extHeartbeatAgeSec})`,
+      `adultDomainCount: ${adultCount}`,
+      `protectionEnabled: ${!!d.protectionEnabled}`,
+      `strictTamperLock: ${!!d.strictTamperLock}`,
+      `enforceExtensionLock: ${!!d.enforceExtensionLock}`,
+      `disableIncognito: ${!!d.disableIncognito}`,
+      `blockNewApps: ${!!d.blockNewApps}`,
+      `accountabilityMode: ${d.accountabilityMode}`,
+      `partnerConfigured: ${!!d.partnerConfigured}`,
+      `recoveryCodeSet: ${!!d.recoveryCodeSet}`,
+      `pendingRequestCount: ${d.pendingRequestCount || 0}`
+    ].join("\n");
+  }
+
+  document.getElementById("openDiagBtn").addEventListener("click", runDiagnosticsModal);
+  document.getElementById("diagRefreshBtn").addEventListener("click", runDiagnosticsModal);
+  document.getElementById("diagCloseBtn").addEventListener("click", () => diagModal.classList.add("hidden"));
+  document.getElementById("diagCopyBtn").addEventListener("click", async () => {
+    if (!lastDiagReportText) return;
+    await nativeSend("copy_text", { text: lastDiagReportText });
+    toast("تم نسخ تقرير التشخيص الآمن (بدون أي بيانات شخصية) ✓", "ok");
   });
 
   // --- First-Time Onboarding Wizard ---

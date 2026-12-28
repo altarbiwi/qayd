@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>قَيد — Qayd</title>
-  <link rel="stylesheet" href="styles.css?v=12" />
+  <link rel="stylesheet" href="styles.css?v=13" />
 </head>
 <body>
   <!-- Optical Liquid Glass SVG Refraction Filter -->
@@ -189,6 +189,7 @@
                 <span class="muted-small">حماية النظام ومنع التحايل وإدارة إضافة المتصفح</span>
               </div>
             </div>
+            <button class="pill-btn soft sm" id="openDiagBtn" title="فحص محلي آمن بدون أي بيانات شخصية">تشخيص سريع</button>
           </div>
 
           <div class="group-rows">
@@ -695,9 +696,30 @@
     </div>
   </div>
 
+  <!-- Privacy-First Diagnostics Modal -->
+  <div class="modal-backdrop hidden" id="diagModalBackdrop">
+    <div class="glass-card modal-card diag-modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>تقرير التشخيص السريع</h3>
+          <span class="muted-small" id="diagSubtitle">جاري فحص حالة الحماية محلياً...</span>
+        </div>
+        <button class="glass-chip circle-btn sm" id="diagCloseBtn">×</button>
+      </div>
+      <div class="upd-security-badge">
+        <span>🔒</span> خصوصية 100%: لا يحتوي التقرير أي بريد أو كلمات مرور أو مواقع أو سجل تصفح
+      </div>
+      <div class="list-area diag-list" id="diagRows"></div>
+      <div class="modal-foot">
+        <button class="pill-btn soft" id="diagRefreshBtn">إعادة الفحص</button>
+        <button class="pill-btn primary" id="diagCopyBtn">نسخ التقرير الآمن</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="app.js?v=15"></script>
+  <script src="app.js?v=16"></script>
 </body>
 </html>
