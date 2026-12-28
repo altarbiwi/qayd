@@ -22,7 +22,10 @@
     pendingList: [],
     eventsList: [],
     installedAppsCache: null,
+    updateInfo: null,
+    updatePollingTimer: null,
     status: {
+      appVersion: "2.2.0",
       protectionEnabled: true,
       dnsProxyRunning: false,
       extensionAlive: false,
@@ -44,10 +47,15 @@
       blockYouTubeShorts: false,
       blockInstagramReels: false,
       blockTikTok: false,
+      blockImageVideoSearch: false,
+      blockWhatsAppChannels: false,
+      blockTelegramSearch: false,
       showBlockScreen: true,
       notifyPartnerOnTamper: false,
       motivationalMessage: "غضّ البصر راحة للقلب وصفاء للذهن — أنت أقوى من هذه اللحظة.",
       focusModeForceEnabled: false,
+      focusDefaultMinutes: 60,
+      focusActiveUntilEpoch: 0,
       enforceExtensionLock: false,
       disableIncognito: true,
       upstreamDnsPrimary: "1.1.1.3",
@@ -236,6 +244,7 @@
     document.getElementById("inpSmtpHost").value = state.cfg.accountability.smtpHost || "smtp.gmail.com";
     document.getElementById("inpSmtpPort").value = state.cfg.accountability.smtpPort || 587;
     document.getElementById("inpMotivational").value = state.cfg.motivationalMessage || "";
+    document.getElementById("inpFocusCustomMins").value = state.cfg.focusDefaultMinutes || 60;
     syncProviderPillFromHost(state.cfg.accountability.smtpHost || "smtp.gmail.com");
   }
 
@@ -259,18 +268,16 @@
     document.getElementById("connPill").textContent = !state.online
       ? "وضع المعاينة"
       : (st.protectionEnabled ? "يعمل بهدوء في الخلفية" : "متوقف مؤقتاً");
-    document.getElementById("statStreak").textContent = st.streakDays || 0;
-    document.getElementById("statBlocked").textContent = st.blockedCount || 0;
     const ac = st.adultDomainCount || 0;
     document.getElementById("adultCountText").textContent =
-      ac > 0 ? `${ac.toLocaleString("en-US")} نطاق محظور محلياً (+ DNS العائلي 1.1.1.3)` : "قاعدة أولية نشطة (+ DNS العائلي 1.1.1.3)";
+      ac > 0 ? `${ac.toLocaleString("en-US")} نطاق محظور محلياً (+ DNS العائلي 1.1.1.3)` : "حجب المواقع الضارة تلقائياً قبل فتحها (+ DNS العائلي 1.1.1.3)";
 
     const extAlive = !!st.extensionAlive;
-    document.getElementById("statExtTitle").textContent = extAlive ? "إضافة كروم متصلة" : "إضافة كروم";
-    document.getElementById("statExtSub").textContent = extAlive ? "تصفية الصفحات ويوتيوب تعمل" : "اضغط للربط في خطوة واحدة";
-    document.getElementById("extLinkAction").textContent = extAlive ? "مفعّلة ✓" : "ربط ←";
-    document.getElementById("extIconWrap").className = `stat-icon ${extAlive ? "teal" : "amber"}`;
-    document.getElementById("extHelperBanner").classList.toggle("hidden", extAlive && state.cfg.enforceExtensionLock);
+    const extPill = document.getElementById("extStatusPill");
+    if (extPill) {
+      extPill.textContent = extAlive ? "متصلة ✓" : "غير متصلة";
+      extPill.classList.toggle("connected", extAlive);
+    }
 
     const sDot = document.getElementById("sessionDot");
     const sLabel = document.getElementById("sessionLabel");
@@ -294,36 +301,6 @@
       updateStatusUiOnly();
       renderPendingList();
     }
-    const ev = await pipeCall({ cmd: "GET_EVENTS" });
-    if (ev && ev.ok && Array.isArray(ev.events)) {
-      state.eventsList = ev.events;
-      renderEventsList();
-    }
-  }
-
-  function renderEventsList() {
-    const el = document.getElementById("eventsListContainer");
-    if (!el) return;
-    if (!state.eventsList.length) {
-      el.innerHTML = `<div class="empty-hint">لا توجد محاولات مسجّلة حتى الآن.</div>`;
-      return;
-    }
-    const srcMap = { dns: "DNS", extension: "المتصفح", agent: "النظام", tamper: "حماية العبث" };
-    el.innerHTML = state.eventsList.slice(0, 20).map((ev) => {
-      const dt = new Date((ev.epochSec || 0) * 1000);
-      const timeStr = isNaN(dt.getTime()) ? "" : dt.toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit" });
-      return `
-        <div class="list-row">
-          <div>
-            <strong>${escapeHtml(ev.reason || "حظر")}</strong>
-            <small>${escapeHtml(ev.detail || "")}</small>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span class="event-badge ${ev.source === "tamper" ? "tamper" : ""}">${srcMap[ev.source] || ev.source}</span>
-            <small>${timeStr}</small>
-          </div>
-        </div>`;
-    }).join("");
   }
 
   async function refreshStatusOnly() {
@@ -348,6 +325,10 @@
         populateConfigInputs();
         render();
       }
+    }
+    const upd = await pipeCall({ cmd: "GET_UPDATE_STATUS" });
+    if (upd && upd.ok && upd.update) {
+      applyUpdateInfo(upd.update);
     }
   }
 
@@ -527,14 +508,58 @@
   });
 
   // --- Render UI (strictly mirrors server state!) ---
-  function render() {
-    const ring = document.getElementById("shieldRing");
-    ring.classList.toggle("paused", !state.cfg.protectionEnabled);
-    document.getElementById("heroEyebrow").textContent = state.cfg.protectionEnabled ? "الحماية الفعّالة" : "الحماية متوقفة مؤقتاً";
-    document.getElementById("heroTitle").textContent = state.cfg.protectionEnabled
-      ? "جهازك محمي وهادئ الآن"
-      : "الحماية بحاجة للتفعيل";
+  function formatCountdown(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
 
+  function updateFocusDurationUi() {
+    const active = !!state.cfg.focusModeForceEnabled;
+    const defMins = Math.max(1, Math.min(1440, parseInt(state.cfg.focusDefaultMinutes, 10) || 60));
+    const untilEp = parseInt(state.cfg.focusActiveUntilEpoch, 10) || 0;
+    const nowEp = Math.floor(Date.now() / 1000);
+    const remSec = untilEp > 0 ? Math.max(0, untilEp - nowEp) : -1;
+
+    document.getElementById("focusNowTitle").textContent = active
+      ? "التركيز العميق نشط الآن"
+      : "التركيز العميق غير مفعّل الآن";
+
+    const descEl = document.getElementById("focusNowDesc");
+    const cdEl = document.getElementById("focusCountdown");
+    if (active) {
+      if (remSec >= 0) {
+        cdEl.classList.remove("hidden");
+        cdEl.textContent = formatCountdown(remSec);
+        descEl.textContent = "سيُغلق الوضع تلقائياً عند انتهاء المؤقت، أو بإذن شريك الأمان قبل ذلك.";
+      } else {
+        cdEl.classList.add("hidden");
+        descEl.textContent = "نشط حالياً — عند إيقافه وتفعيله لاحقاً سيعمل بالمدة الافتراضية المحددة.";
+      }
+    } else {
+      cdEl.classList.add("hidden");
+      descEl.textContent = `فعّله فوراً لإبعاد المتصفحات والبرامج المشتّتة لمدة ${defMins} دقيقة تلقائياً.`;
+    }
+
+    const bar = document.getElementById("focusDurationBar");
+    bar.classList.toggle("locked", active);
+    document.querySelectorAll("#focusDurPills .delay-pill").forEach((p) => {
+      p.classList.toggle("active", +p.dataset.mins === defMins);
+      p.disabled = active;
+    });
+    const customInp = document.getElementById("inpFocusCustomMins");
+    if (document.activeElement !== customInp) customInp.value = defMins;
+    customInp.disabled = active;
+    document.getElementById("applyFocusDurBtn").disabled = active;
+    document.getElementById("focusDurNote").textContent = active
+      ? "الوضع مفعّل الآن — لا يمكن تعديل المدة أثناء التفعيل إلا بعد إيقافه بإذن شريك الأمان."
+      : "يمكنك تعديل المدة بحرية بدون إذن الشريك طالما الوضع غير مفعّل.";
+  }
+
+  function render() {
     updateStatusUiOnly();
 
     // Toggles strictly reflect server config
@@ -548,13 +573,14 @@
     document.getElementById("swShorts").checked = !!state.cfg.blockYouTubeShorts;
     document.getElementById("swReels").checked = !!state.cfg.blockInstagramReels;
     document.getElementById("swTikTok").checked = !!state.cfg.blockTikTok;
+    document.getElementById("swImgVidSearch").checked = !!state.cfg.blockImageVideoSearch;
+    document.getElementById("swWaChannels").checked = !!state.cfg.blockWhatsAppChannels;
+    document.getElementById("swTgSearch").checked = !!state.cfg.blockTelegramSearch;
     document.getElementById("swBlockNewApps").checked = !!state.cfg.blockNewApps;
     document.getElementById("swShowBlockScreen").checked = state.cfg.showBlockScreen !== false;
     document.getElementById("swTamperAlert").checked = !!state.cfg.notifyPartnerOnTamper;
     document.getElementById("swFocusForce").checked = !!state.cfg.focusModeForceEnabled;
-    document.getElementById("focusNowTitle").textContent = state.cfg.focusModeForceEnabled
-      ? "التركيز العميق نشط الآن"
-      : "التركيز العميق غير مفعّل الآن";
+    updateFocusDurationUi();
 
     // Chips — clicking × NEVER deletes locally; it sends a per-action request!
     renderChips("keywordsChips", state.cfg.globalKeywords, (val) => {
@@ -699,8 +725,48 @@
   bindProtectionToggle("swShorts", "blockYouTubeShorts", "حظر YouTube Shorts");
   bindProtectionToggle("swReels", "blockInstagramReels", "حظر Instagram Reels");
   bindProtectionToggle("swTikTok", "blockTikTok", "حظر TikTok");
-  bindProtectionToggle("swTamperAlert", "notifyPartnerOnTamper", "تنبيه الشريك عند محاولة العبث");
-  bindProtectionToggle("swFocusForce", "focusModeForceEnabled", "التركيز العميق");
+  bindProtectionToggle("swImgVidSearch", "blockImageVideoSearch", "حظر البحث عن الصور والفيديوهات");
+  bindProtectionToggle("swWaChannels", "blockWhatsAppChannels", "حظر قنوات واتساب");
+  bindProtectionToggle("swTgSearch", "blockTelegramSearch", "حظر بحث تيليجرام");
+  bindProtectionToggle("swTamperAlert", "notifyPartnerOnTamper", "تنبيه الشريك عند العبث أو 3 مخالفات");
+
+  // Deep Focus toggle passes chosen duration when enabling
+  document.getElementById("swFocusForce").addEventListener("change", (e) => {
+    if (e.target.checked) {
+      const mins = Math.max(1, Math.min(1440, parseInt(state.cfg.focusDefaultMinutes, 10) || 60));
+      tighten("SET_BOOL_TRUE", { field: "focusModeForceEnabled", durationMinutes: mins },
+        `بدأ التركيز العميق لمدة ${mins} دقيقة ✓`);
+    } else {
+      e.target.checked = true;
+      requestLoosen("DISABLE_SETTING", "إلغاء تفعيل التركيز العميق", { field: "focusModeForceEnabled" });
+    }
+  });
+
+  async function setFocusDuration(mins) {
+    if (state.cfg.focusModeForceEnabled) {
+      return toast("لا يمكن تغيير المدة أثناء تفعيل التركيز العميق.", "warn");
+    }
+    const val = Math.max(1, Math.min(1440, parseInt(mins, 10) || 60));
+    if (!state.online) {
+      state.cfg.focusDefaultMinutes = val;
+      updateFocusDurationUi();
+      return toast(`تم ضبط المدة على ${val} دقيقة (معاينة)`, "ok");
+    }
+    const r = await pipeCall({ cmd: "SET_FOCUS_DURATION", minutes: val });
+    if (r && r.ok && r.config) {
+      applyServerConfig(r.config);
+      toast(`تم ضبط مدة التركيز العميق على ${val} دقيقة ✓`, "ok");
+    } else {
+      toast(r?.error || "تعذر تعديل المدة.", "err");
+      updateFocusDurationUi();
+    }
+  }
+  document.querySelectorAll("#focusDurPills .delay-pill").forEach((pill) => {
+    pill.addEventListener("click", () => setFocusDuration(+pill.dataset.mins));
+  });
+  document.getElementById("applyFocusDurBtn").addEventListener("click", () => {
+    setFocusDuration(document.getElementById("inpFocusCustomMins").value);
+  });
 
   // New Apps Guard: snapshot currently installed apps as approved baseline before enabling!
   document.getElementById("swBlockNewApps").addEventListener("change", async (e) => {
@@ -757,26 +823,15 @@
     }
   });
 
-  document.getElementById("heroFocusBtn").addEventListener("click", () => {
-    if (!state.cfg.focusModeForceEnabled) {
-      tighten("SET_BOOL_TRUE", { field: "focusModeForceEnabled" }, "بدأ التركيز العميق الآن ✓");
-    } else {
-      requestLoosen("DISABLE_SETTING", "إيقاف التركيز العميق", { field: "focusModeForceEnabled" });
-    }
-  });
-  document.getElementById("heroSaveBtn").addEventListener("click", () => {
-    toast("جميع التغييرات تُحفظ وتُطبق تلقائياً فور تنفيذها ✓", "ok");
-  });
   document.getElementById("retryConnectBtn").addEventListener("click", loadAll);
 
-  async function linkChrome() {
-    const r = await nativeSend("open_chrome_extensions");
-    if (r && r.ok) toast("تم نسخ مسار الإضافة وفتح صفحة الإضافات في المتصفح ✓", "ok");
+  async function linkBrowserExtension(browser = "auto") {
+    const r = await nativeSend("open_chrome_extensions", { browser });
+    if (r && r.ok) toast("تم نسخ مسار الإضافة وفتح صفحة الإضافات — فعّل وضع المطور ثم «تحميل إضافة مفكوكة» ✓", "ok");
     else toast("مسار الإضافة: C:\\Program Files\\Qayd\\extension", "warn");
   }
-  document.getElementById("linkChromeBtn").addEventListener("click", linkChrome);
-  document.getElementById("extStatCard").addEventListener("click", () => {
-    if (!state.status.extensionAlive) linkChrome();
+  document.querySelectorAll("[data-ext-browser]").forEach((btn) => {
+    btn.addEventListener("click", () => linkBrowserExtension(btn.dataset.extBrowser));
   });
 
   // --- Accountability Partner Wiring ---
@@ -845,8 +900,15 @@
       smtpUseTls: true
     });
     if (r && r.ok) {
-      toast("وصلت رسالة التجربة لبريد شريكك بنجاح! ✓", "ok");
-      await loadAll();
+      toast("وصلت رسالة التجربة لبريد شريكك بنجاح! اضغط الآن «حفظ إعدادات البريد» لتثبيتها ✓", "ok");
+      // Keep the user's typed emails & password intact — DO NOT call loadAll()!
+      const typedPartner = document.getElementById("inpPartnerEmail").value.trim();
+      const typedUser = document.getElementById("inpSmtpUser").value.trim();
+      if (state.cfg.accountability.partnerEmail === typedPartner &&
+          state.cfg.accountability.smtpUsername === typedUser) {
+        state.cfg.accountability.emailVerified = true;
+      }
+      updateStatusUiOnly();
     } else {
       toast("تعذر الإرسال: " + ((r && r.error) ? r.error : "تحقق من البريد وكلمة مرور التطبيقات"), "err");
     }
@@ -951,12 +1013,27 @@
     return [];
   }
 
+  function renderAppRowHtml(a, isSelected = false) {
+    const initial = escapeHtml((a.name || a.exe || "?").trim().charAt(0).toUpperCase());
+    const iconHtml = a.icon
+      ? `<img class="app-picker-icon" src="${a.icon}" alt="" />`
+      : `<span class="app-picker-icon-fallback">${initial}</span>`;
+    return `
+      <button type="button" class="app-picker-item ${isSelected ? "selected" : ""}" data-exe="${escapeHtml(a.exe)}">
+        <span class="app-picker-left">
+          ${iconHtml}
+          <strong>${escapeHtml(a.name)}</strong>
+        </span>
+        <small>${escapeHtml(a.exe)}</small>
+      </button>`;
+  }
+
   async function openAppPickerModal(title, onSelect, confirmLabel = "اختيار وحفظ", extraHtml = "") {
     let selectedExe = "";
     openModal(
       title,
       `<div class="field"><input id="mAppSearch" placeholder="ابحث باسم البرنامج (مثل Discord أو Chrome)..." /></div>
-       <div class="app-picker-list" id="mAppPickerList"><div class="empty-hint">جاري قراءة البرامج المثبّتة على جهازك...</div></div>
+       <div class="app-picker-list" id="mAppPickerList"><div class="empty-hint">جاري قراءة البرامج وشعاراتها...</div></div>
        <div class="field"><label>أو اكتب اسم الملف يدوياً (اختياري)</label><input id="mVal" dir="ltr" placeholder="example.exe" /></div>
        ${extraHtml}`,
       () => {
@@ -979,12 +1056,7 @@
         listEl.innerHTML = `<div class="empty-hint">لا توجد نتائج مطابقة — يمكنك كتابة اسم الملف يدوياً بالأسفل.</div>`;
         return;
       }
-      listEl.innerHTML = filtered.slice(0, 80).map((a) => `
-        <button type="button" class="app-picker-item ${selectedExe === a.exe ? "selected" : ""}" data-exe="${escapeHtml(a.exe)}">
-          <strong>${escapeHtml(a.name)}</strong>
-          <small>${escapeHtml(a.exe)}</small>
-        </button>
-      `).join("");
+      listEl.innerHTML = filtered.slice(0, 80).map((a) => renderAppRowHtml(a, selectedExe === a.exe)).join("");
       listEl.querySelectorAll(".app-picker-item").forEach((btn) => {
         btn.addEventListener("click", () => {
           selectedExe = btn.dataset.exe;
@@ -1083,13 +1155,141 @@
     const apps = await getInstalledApps();
     const listEl = document.getElementById("mFocusAppsList");
     if (!listEl) return;
-    listEl.innerHTML = apps.slice(0, 60).map((a) => `
-      <button type="button" class="app-picker-item" data-exe="${escapeHtml(a.exe)}">
-        <strong>${escapeHtml(a.name)}</strong><small>${escapeHtml(a.exe)}</small>
-      </button>`).join("");
+    listEl.innerHTML = apps.slice(0, 60).map((a) => renderAppRowHtml(a, false)).join("");
     listEl.querySelectorAll(".app-picker-item").forEach((btn) => {
       btn.addEventListener("click", () => btn.classList.toggle("selected"));
     });
+  });
+
+  // --- Signed Auto-Update Flow ---
+  const updModal = document.getElementById("updateModalBackdrop");
+  const updInstallBtn = document.getElementById("updInstallBtn");
+  const updLaterBtn = document.getElementById("updLaterBtn");
+  const updProgressWrap = document.getElementById("updProgressWrap");
+
+  function applyUpdateInfo(info) {
+    state.updateInfo = info;
+    const avail = !!(info && info.updateAvailable && info.verified);
+    document.getElementById("updateDot").classList.toggle("hidden", !avail);
+    const banner = document.getElementById("updateBanner");
+    banner.classList.toggle("hidden", !avail);
+    if (avail) {
+      const cur = info.currentVersion || state.status.appVersion || "2.1.0";
+      document.getElementById("updateBannerTitle").textContent = `يتوفر تحديث جديد: قَيد v${info.latestVersion}`;
+      const mb = info.zipSize ? ` (${(info.zipSize / (1024 * 1024)).toFixed(1)} MB)` : "";
+      document.getElementById("updateBannerSub").textContent =
+        `النسخة الحالية v${cur} ← v${info.latestVersion}${mb} · موقّع رقمياً ولا يؤثر على إعداداتك.`;
+    }
+  }
+
+  function formatStageAr(stage) {
+    switch (stage) {
+      case "checking": return "جاري التحقق من التحديثات...";
+      case "downloading": return "جاري تنزيل حزمة التحديث...";
+      case "verifying": return "جاري التحقق من التوقيع الرقمي وسلامة الملف...";
+      case "extracting": return "جاري فك الحزمة بأمان...";
+      case "swapping": return "جاري استبدال الملفات بدون حذف الإعدادات...";
+      case "restarting": return "تم التحديث بنجاح! جاري إعادة تشغيل قَيد...";
+      default: return "جاري التحضير...";
+    }
+  }
+
+  function openUpdateModal(info) {
+    if (!info) return;
+    const cur = info.currentVersion || state.status.appVersion || "2.1.0";
+    document.getElementById("updModalTitle").textContent = `تحديث قَيد إلى v${info.latestVersion}`;
+    document.getElementById("updVersionJump").textContent = `v${cur}  ←  v${info.latestVersion}`;
+    document.getElementById("updNotesBox").textContent =
+      (info.notes && info.notes.trim()) ? info.notes.trim() : "تحديثات وتحسينات عامة للبرنامج.";
+    updProgressWrap.classList.toggle("hidden", !info.installing);
+    updInstallBtn.disabled = !!info.installing;
+    updInstallBtn.textContent = info.installing ? "جاري التحديث..." : "تحديث الآن";
+    updLaterBtn.disabled = !!info.installing;
+    updModal.classList.remove("hidden");
+  }
+
+  function closeUpdateModal() {
+    if (state.updateInfo && state.updateInfo.installing) return;
+    updModal.classList.add("hidden");
+  }
+
+  document.getElementById("updCloseBtn").addEventListener("click", closeUpdateModal);
+  document.getElementById("updLaterBtn").addEventListener("click", closeUpdateModal);
+  document.getElementById("viewUpdateNotesBtn").addEventListener("click", () => openUpdateModal(state.updateInfo));
+  document.getElementById("bannerUpdateNowBtn").addEventListener("click", () => openUpdateModal(state.updateInfo));
+
+  document.getElementById("checkUpdateBtn").addEventListener("click", async () => {
+    if (!state.online) return toast("وضع المعاينة — شغّل المثبّت أولاً للتحقق من التحديثات.", "warn");
+    toast("جاري التحقق من وجود تحديثات موقّعة...", "ok");
+    const r = await pipeCall({ cmd: "CHECK_UPDATE" });
+    if (!r || !r.ok || !r.update) {
+      return toast("تعذّر التحقق من التحديثات حالياً.", "err");
+    }
+    applyUpdateInfo(r.update);
+    if (r.update.updateAvailable && r.update.verified) {
+      openUpdateModal(r.update);
+    } else if (r.update.error) {
+      toast(r.update.error, "warn");
+    } else {
+      const cur = r.update.currentVersion || state.status.appVersion || "2.1.0";
+      toast(`أنت تستخدم أحدث إصدار من قَيد (v${cur}) ✓`, "ok");
+    }
+  });
+
+  function startUpdateProgressPolling() {
+    if (state.updatePollingTimer) clearInterval(state.updatePollingTimer);
+    state.updatePollingTimer = setInterval(async () => {
+      const r = await pipeCall({ cmd: "GET_UPDATE_STATUS" });
+      if (!r || !r.ok) {
+        // Pipe closed briefly while QaydService swaps into the brand-new version!
+        clearInterval(state.updatePollingTimer);
+        state.updatePollingTimer = null;
+        document.getElementById("updProgressStage").textContent = "تم التحديث بنجاح! جاري إعادة تشغيل قَيد...";
+        document.getElementById("updProgressPct").textContent = "100%";
+        document.getElementById("updProgressFill").style.width = "100%";
+        setTimeout(() => nativeFire("restart_self"), 1600);
+        return;
+      }
+      const u = r.update || {};
+      state.updateInfo = u;
+      document.getElementById("updProgressStage").textContent = formatStageAr(u.stage);
+      const pct = Math.max(0, Math.min(100, u.progressPct || 0));
+      document.getElementById("updProgressPct").textContent = `${pct}%`;
+      document.getElementById("updProgressFill").style.width = `${pct}%`;
+
+      if (u.stage === "error") {
+        clearInterval(state.updatePollingTimer);
+        state.updatePollingTimer = null;
+        updInstallBtn.disabled = false;
+        updInstallBtn.textContent = "إعادة المحاولة";
+        updLaterBtn.disabled = false;
+        toast(u.error || "تعذّر إكمال التحديث.", "err");
+      } else if (u.stage === "restarting") {
+        clearInterval(state.updatePollingTimer);
+        state.updatePollingTimer = null;
+        setTimeout(() => nativeFire("restart_self"), 1500);
+      }
+    }, 800);
+  }
+
+  updInstallBtn.addEventListener("click", async () => {
+    if (!state.online) return;
+    updInstallBtn.disabled = true;
+    updInstallBtn.textContent = "جاري التحديث...";
+    updLaterBtn.disabled = true;
+    updProgressWrap.classList.remove("hidden");
+    document.getElementById("updProgressStage").textContent = "جاري التحقق من التوقيع الرقمي...";
+    document.getElementById("updProgressPct").textContent = "5%";
+    document.getElementById("updProgressFill").style.width = "5%";
+    const r = await pipeCall({ cmd: "INSTALL_UPDATE" });
+    if (!r || !r.ok) {
+      updInstallBtn.disabled = false;
+      updInstallBtn.textContent = "تحديث الآن";
+      updLaterBtn.disabled = false;
+      toast(r?.error || "تعذّر بدء التحديث.", "err");
+      return;
+    }
+    startUpdateProgressPolling();
   });
 
   // --- First-Time Onboarding Wizard ---
@@ -1124,4 +1324,12 @@
   if (!hashTab && !localStorage.getItem("qayd_onboarded")) openOnboarding();
   loadAll();
   setInterval(refreshStatusOnly, 5000);
+  setInterval(() => {
+    if (!state.cfg.focusModeForceEnabled) return;
+    updateFocusDurationUi();
+    const untilEp = parseInt(state.cfg.focusActiveUntilEpoch, 10) || 0;
+    if (untilEp > 0 && Math.floor(Date.now() / 1000) >= untilEp) {
+      loadAll();
+    }
+  }, 1000);
 })();

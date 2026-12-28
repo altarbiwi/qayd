@@ -63,11 +63,16 @@ struct ShieldConfig {
     bool blockUnsupportedBrowsers = true;
     bool blockNewApps = false;
     bool focusModeForceEnabled = false;
+    int focusDefaultMinutes = 60;         // Default Deep Focus duration: 1 hour (60 mins)
+    uint64_t focusActiveUntilEpoch = 0;   // Epoch seconds when forced Deep Focus ends (0 = indefinite legacy)
     bool enforceExtensionLock = false;
     bool disableIncognito = true;
     bool blockYouTubeShorts = false;
     bool blockInstagramReels = false;
     bool blockTikTok = false;
+    bool blockImageVideoSearch = false;
+    bool blockWhatsAppChannels = false;
+    bool blockTelegramSearch = false;
     bool showBlockScreen = true;          // Always freely toggleable WITHOUT partner approval!
     bool notifyPartnerOnTamper = false;   // Optional email alert on tamper/bypass attempts
     std::string motivationalMessage = "غضّ البصر راحة للقلب وصفاء للذهن — أنت أقوى من هذه اللحظة.";

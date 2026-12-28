@@ -182,7 +182,10 @@ bool IsFocusScheduleActive(const qayd::model::ShieldConfig& cfg, std::set<std::s
     int wdayBit = 1 << localTm.tm_wday;
     int nowMins = localTm.tm_hour * 60 + localTm.tm_min;
 
-    bool active = cfg.focusModeForceEnabled;
+    uint64_t nowEp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    bool active = cfg.focusModeForceEnabled &&
+                  (cfg.focusActiveUntilEpoch == 0 || nowEp < cfg.focusActiveUntilEpoch);
     for (const auto& sched : cfg.focusSchedules) {
         if (!sched.enabled) continue;
         if ((sched.daysMask & wdayBit) == 0) continue;
@@ -278,9 +281,10 @@ void EnforceRunningProcesses(const qayd::model::ShieldConfig& cfg) {
                 }
             }
 
-            // 4. Browser Extension Heartbeat Enforcement (Chrome & Edge)
+            // 4. Browser Extension Heartbeat Enforcement (Chromium browsers)
             if (!shouldTerminate && cfg.enforceExtensionLock &&
-                (procLower == "chrome.exe" || procLower == "msedge.exe")) {
+                (procLower == "chrome.exe" || procLower == "msedge.exe" ||
+                 procLower == "brave.exe" || procLower == "vivaldi.exe" || procLower == "opera.exe")) {
                 anyEnforcedChromiumRunning = true;
                 if (s_chromiumFirstSeenTick == 0) {
                     s_chromiumFirstSeenTick = GetTickCount64();
@@ -428,6 +432,76 @@ void InspectForegroundWindowUia(IUIAutomation* uia, const qayd::model::ShieldCon
     }
 
     // 4. Evaluate Blocked Domains (in case browser used cached page or non-standard URL)
+    std::string collectedLower = qayd::model::ToLowerAscii(collectedText);
+    if (cfg.blockImageVideoSearch && IsKnownBrowserExe(procLower)) {
+        if (collectedLower.find("tbm=isch") != std::string::npos ||
+            collectedLower.find("tbm=vid") != std::string::npos ||
+            collectedLower.find("udm=2") != std::string::npos ||
+            collectedLower.find("udm=7") != std::string::npos ||
+            collectedLower.find("/images/search") != std::string::npos ||
+            collectedLower.find("/videos/search") != std::string::npos ||
+            collectedLower.find("iax=images") != std::string::npos ||
+            collectedLower.find("iax=videos") != std::string::npos) {
+            CloseBrowserTabOrMinimizeWindow(hwnd, true);
+            ShowBlockOverlay("حظر البحث عن الصور والفيديوهات", detectedDomain.empty() ? procName : detectedDomain, cfg);
+            return;
+        }
+    }
+
+    if (cfg.blockWhatsAppChannels) {
+        bool isWaApp = (procLower == "whatsapp.exe" || procLower == "whatsapp.root.exe");
+        bool isWaChannelUrl = (collectedLower.find("whatsapp.com/channel") != std::string::npos);
+        bool isWaChannelUi = isWaApp && (
+            collectedLower.find("discover channels") != std::string::npos ||
+            collectedLower.find("find channels") != std::string::npos ||
+            collectedLower.find("استكشاف القنوات") != std::string::npos ||
+            collectedLower.find("البحث عن قنوات") != std::string::npos);
+        if (isWaChannelUrl || isWaChannelUi) {
+            CloseBrowserTabOrMinimizeWindow(hwnd, IsKnownBrowserExe(procLower));
+            ShowBlockOverlay("حظر قنوات واتساب", isWaApp ? "WhatsApp" : "whatsapp.com/channel", cfg);
+            return;
+        }
+    }
+
+    if (cfg.blockTelegramSearch && procLower == "telegram.exe") {
+        // Inspect focused element name in Telegram Desktop for search bar activity
+        IUIAutomationElement* foc = nullptr;
+        if (SUCCEEDED(uia->GetFocusedElement(&foc)) && foc) {
+            BSTR nm = nullptr;
+            std::string focName;
+            if (SUCCEEDED(foc->get_CurrentName(&nm)) && nm) {
+                focName = qayd::model::ToLowerAscii(WideToUtf8(nm));
+                SysFreeString(nm);
+            }
+            IUIAutomationValuePattern* vp = nullptr;
+            std::string focVal;
+            if (SUCCEEDED(foc->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&vp))) && vp) {
+                BSTR vb = nullptr;
+                if (SUCCEEDED(vp->get_CurrentValue(&vb)) && vb) {
+                    focVal = WideToUtf8(vb);
+                    SysFreeString(vb);
+                }
+                vp->Release();
+            }
+            foc->Release();
+            if (!focVal.empty() && (focName == "search" || focName == "بحث" || focName.find("search") != std::string::npos)) {
+                // Clear Telegram search text immediately & notify
+                INPUT inputs[4]{};
+                inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_CONTROL;
+                inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = 'A';
+                inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = 'A'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+                inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_CONTROL; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(4, inputs, sizeof(INPUT));
+                INPUT bs[2]{};
+                bs[0].type = INPUT_KEYBOARD; bs[0].ki.wVk = VK_BACK;
+                bs[1].type = INPUT_KEYBOARD; bs[1].ki.wVk = VK_BACK; bs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, bs, sizeof(INPUT));
+                ShowBlockOverlay("حظر بحث تيليجرام", "Telegram Search", cfg);
+                return;
+            }
+        }
+    }
+
     if (!detectedDomain.empty()) {
         for (const auto& bd : cfg.blockedDomains) {
             if (qayd::model::HostMatchesPattern(detectedDomain, bd)) {

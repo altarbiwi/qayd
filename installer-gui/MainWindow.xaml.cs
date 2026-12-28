@@ -1,8 +1,11 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -48,6 +51,114 @@ public partial class MainWindow : Window
                 : "افتح برنامج قَيد ← تبويب «شريك الأمان» ← «طلب إزالة البرنامج» وأدخل رمز الموافقة أولاً.";
             PrimaryBtn.IsEnabled = File.Exists(FlagPath);
         }
+        else if (TryQueryInstalledVersion(out string installedVer))
+        {
+            TitleText.Text = "تحديث قَيد — Qayd";
+            SubtitleText.Text = $"النسخة المثبّتة حالياً: v{installedVer}";
+            PrimaryBtn.Content = "تشغيل التحديث الموقّع الآن";
+            InfoPanel.Visibility = Visibility.Collapsed;
+            ProgressPanel.Visibility = Visibility.Visible;
+            StepText.Text = "برنامج قَيد مثبّت بالفعل على جهازك!";
+            LogText.Text = "اضغط «تشغيل التحديث الموقّع الآن» لجلب أحدث نسخة موقّعة رقمياً من GitHub وتحديث البرنامج مباشرة مع بقاء جميع إعداداتك وشريك الأمان كما هي — بدون أي حذف.";
+            _isUpgradeMode = true;
+        }
+    }
+
+    private readonly bool _isUpgradeMode;
+
+    private static bool TryQueryInstalledVersion(out string version)
+    {
+        version = "";
+        try
+        {
+            if (!File.Exists(Path.Combine(InstallDir, "QaydService.exe"))) return false;
+            using var client = new NamedPipeClientStream(".", "QaydCore", PipeDirection.InOut, PipeOptions.None);
+            client.Connect(600);
+            byte[] req = Encoding.UTF8.GetBytes("{\"cmd\":\"GET_STATUS\"}\n");
+            client.Write(req, 0, req.Length);
+            client.Flush();
+            using var sr = new StreamReader(client, Encoding.UTF8);
+            string? line = sr.ReadLine();
+            if (string.IsNullOrWhiteSpace(line)) return false;
+            using var doc = JsonDocument.Parse(line);
+            if (doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean())
+            {
+                version = doc.RootElement.TryGetProperty("appVersion", out var vEl) ? (vEl.GetString() ?? "2.0.0") : "2.0.0";
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static JsonDocument? SendPipe(string jsonLine, int timeoutMs = 15000)
+    {
+        using var client = new NamedPipeClientStream(".", "QaydCore", PipeDirection.InOut, PipeOptions.None);
+        client.Connect(timeoutMs);
+        byte[] req = Encoding.UTF8.GetBytes(jsonLine + "\n");
+        client.Write(req, 0, req.Length);
+        client.Flush();
+        using var sr = new StreamReader(client, Encoding.UTF8);
+        string? line = sr.ReadLine();
+        return string.IsNullOrWhiteSpace(line) ? null : JsonDocument.Parse(line);
+    }
+
+    private void RunSignedUpgradeViaPipe()
+    {
+        SetProgress(10, "جاري فحص التحديث الموقّع على GitHub...", "يتم التحقق من التوقيع الرقمي ECDSA P-256");
+        using var chk = SendPipe("{\"cmd\":\"CHECK_UPDATE\"}", 25000);
+        if (chk is null || !chk.RootElement.TryGetProperty("update", out var up))
+            throw new InvalidOperationException("هذه النسخة المثبّتة قديمة ولا تدعم المحدّث الموقّع بعد — اطلب الإزالة مرة واحدة من شريك الأمان ثم شغّل Qayd-Setup.exe.");
+
+        bool avail = up.TryGetProperty("updateAvailable", out var av) && av.GetBoolean();
+        string errMsg = up.TryGetProperty("error", out var er) ? (er.GetString() ?? "") : "";
+        if (!avail)
+        {
+            if (!string.IsNullOrWhiteSpace(errMsg)) throw new InvalidOperationException(errMsg);
+            SetProgress(100, "أنت تستخدم أحدث إصدار من قَيد بالفعل ✓", "لا يلزم إجراء أي تحديث حالياً.");
+            return;
+        }
+
+        string nextVer = up.TryGetProperty("latestVersion", out var lv) ? (lv.GetString() ?? "") : "";
+        SetProgress(20, $"جاري تنزيل وتثبيت قَيد v{nextVer}...", "لن تتأثر أي إعدادات أو كلمات محظورة أو شريك الأمان.");
+        using var inst = SendPipe("{\"cmd\":\"INSTALL_UPDATE\"}", 10000);
+        if (inst is null || !(inst.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean()))
+            throw new InvalidOperationException("تعذّر بدء التحديث.");
+
+        for (int i = 0; i < 120; i++)
+        {
+            Thread.Sleep(1000);
+            try
+            {
+                using var st = SendPipe("{\"cmd\":\"GET_UPDATE_STATUS\"}", 4000);
+                if (st is null || !st.RootElement.TryGetProperty("update", out var u)) continue;
+                int pct = u.TryGetProperty("progressPct", out var pc) ? pc.GetInt32() : 30;
+                string stage = u.TryGetProperty("stage", out var sg) ? (sg.GetString() ?? "") : "";
+                string err = u.TryGetProperty("error", out var er2) ? (er2.GetString() ?? "") : "";
+                if (stage == "error") throw new InvalidOperationException(err);
+                string stageAr = stage switch
+                {
+                    "downloading" => "جاري تنزيل حزمة التحديث...",
+                    "verifying" => "جاري التحقق من التوقيع الرقمي وسلامة الملف...",
+                    "extracting" => "جاري فك الحزمة بأمان...",
+                    "swapping" => "جاري استبدال ملفات البرنامج...",
+                    "restarting" => $"تم التحديث إلى v{nextVer} بنجاح — جاري إعادة تشغيل الخدمة!",
+                    _ => "جاري التحديث..."
+                };
+                SetProgress(Math.Max(20, pct), stageAr);
+                if (stage == "restarting")
+                {
+                    Thread.Sleep(1800);
+                    return;
+                }
+            }
+            catch (IOException)
+            {
+                // Pipe drops briefly while QaydService restarts into the new version!
+                SetProgress(100, $"تم التحديث إلى v{nextVer} بنجاح ✓", "أُعيد تشغيل الحماية تلقائياً بالنسخة الجديدة.");
+                return;
+            }
+        }
     }
 
     private void DragBar_MouseDown(object sender, MouseButtonEventArgs e)
@@ -88,6 +199,11 @@ public partial class MainWindow : Window
                 SetProgress(100, "تمت إزالة قَيد بنجاح ✓", "حُذفت جميع الخدمات والملفات والإعدادات بشكل نظيف.");
                 PrimaryBtn.Content = "إغلاق";
             }
+            else if (_isUpgradeMode)
+            {
+                await Task.Run(RunSignedUpgradeViaPipe);
+                PrimaryBtn.Content = "فتح قَيد";
+            }
             else
             {
                 await Task.Run(RunInstall);
@@ -95,6 +211,22 @@ public partial class MainWindow : Window
                     "اضغط «فتح قَيد وربط إضافة كروم» لبدء الاستخدام فوراً. تم نسخ مسار الإضافة تلقائياً للحافظة.");
                 PrimaryBtn.Content = "فتح قَيد وربط إضافة كروم";
             }
+            _finished = true;
+            PrimaryBtn.IsEnabled = true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            SetProgress(0, "قَيد مثبّت ويعمل حالياً بحماية شريك الأمان",
+                "ملفات البرنامج مقفلة لمنع التلاعب أو الحذف الاندفاعي.\nلتحديث البرنامج إلى النسخة الجديدة:\n1. افتح قَيد ← تبويب «شريك الأمان» ← «طلب إزالة البرنامج».\n2. بعد موافقة الشريك، شغّل الإزالة ثم افتح Qayd-Setup.exe من جديد.");
+            PrimaryBtn.Content = "إغلاق";
+            _finished = true;
+            PrimaryBtn.IsEnabled = true;
+        }
+        catch (IOException ioEx) when (ioEx.Message.Contains("being used by another process", StringComparison.OrdinalIgnoreCase))
+        {
+            SetProgress(0, "تعذّر تحديث الملفات لأن قَيد يعمل حالياً",
+                "أغلق نافذة قَيد، وإذا كانت الخدمة محمية بشريك الأمان، اطلب الإزالة أولاً من تبويب «شريك الأمان» ثم أعد تشغيل Qayd-Setup.exe.");
+            PrimaryBtn.Content = "إغلاق";
             _finished = true;
             PrimaryBtn.IsEnabled = true;
         }
@@ -182,7 +314,7 @@ public partial class MainWindow : Window
         using (var arp = Registry.LocalMachine.CreateSubKey(ArpKey))
         {
             arp?.SetValue("DisplayName", "قَيد — Qayd");
-            arp?.SetValue("DisplayVersion", "2.0.0");
+            arp?.SetValue("DisplayVersion", "2.2.0");
             arp?.SetValue("Publisher", "Qayd Open Source");
             arp?.SetValue("InstallLocation", InstallDir);
             arp?.SetValue("DisplayIcon", Path.Combine(InstallDir, "QaydUI.exe"));

@@ -21,11 +21,16 @@ inline json::Value SerializeConfig(const model::ShieldConfig& cfg) {
     root["blockUnsupportedBrowsers"] = cfg.blockUnsupportedBrowsers;
     root["blockNewApps"] = cfg.blockNewApps;
     root["focusModeForceEnabled"] = cfg.focusModeForceEnabled;
+    root["focusDefaultMinutes"] = cfg.focusDefaultMinutes;
+    root["focusActiveUntilEpoch"] = static_cast<int64_t>(cfg.focusActiveUntilEpoch);
     root["enforceExtensionLock"] = cfg.enforceExtensionLock;
     root["disableIncognito"] = cfg.disableIncognito;
     root["blockYouTubeShorts"] = cfg.blockYouTubeShorts;
     root["blockInstagramReels"] = cfg.blockInstagramReels;
     root["blockTikTok"] = cfg.blockTikTok;
+    root["blockImageVideoSearch"] = cfg.blockImageVideoSearch;
+    root["blockWhatsAppChannels"] = cfg.blockWhatsAppChannels;
+    root["blockTelegramSearch"] = cfg.blockTelegramSearch;
     root["showBlockScreen"] = cfg.showBlockScreen;
     root["notifyPartnerOnTamper"] = cfg.notifyPartnerOnTamper;
     root["motivationalMessage"] = cfg.motivationalMessage;
@@ -128,11 +133,21 @@ inline bool DeserializeConfig(const std::string& jsonText, model::ShieldConfig& 
     cfg.blockUnsupportedBrowsers = readBool("blockUnsupportedBrowsers", true);
     cfg.blockNewApps = readBool("blockNewApps", false);
     cfg.focusModeForceEnabled = readBool("focusModeForceEnabled", false);
+    cfg.focusDefaultMinutes = static_cast<int>(root.Get("focusDefaultMinutes").AsInt(60));
+    if (cfg.focusDefaultMinutes < 1) cfg.focusDefaultMinutes = 60;
+    if (cfg.focusDefaultMinutes > 1440) cfg.focusDefaultMinutes = 1440;
+    {
+        int64_t ep = root.Get("focusActiveUntilEpoch").AsInt(0);
+        cfg.focusActiveUntilEpoch = (ep > 0) ? static_cast<uint64_t>(ep) : 0ULL;
+    }
     cfg.enforceExtensionLock = readBool("enforceExtensionLock", false);
     cfg.disableIncognito = readBool("disableIncognito", true);
     cfg.blockYouTubeShorts = readBool("blockYouTubeShorts", false);
     cfg.blockInstagramReels = readBool("blockInstagramReels", false);
     cfg.blockTikTok = readBool("blockTikTok", false);
+    cfg.blockImageVideoSearch = readBool("blockImageVideoSearch", false);
+    cfg.blockWhatsAppChannels = readBool("blockWhatsAppChannels", false);
+    cfg.blockTelegramSearch = readBool("blockTelegramSearch", false);
     cfg.showBlockScreen = readBool("showBlockScreen", true);
     cfg.notifyPartnerOnTamper = readBool("notifyPartnerOnTamper", false);
     cfg.motivationalMessage = readStr("motivationalMessage",

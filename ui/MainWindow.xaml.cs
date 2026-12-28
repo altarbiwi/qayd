@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media.Imaging;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 using QaydUI.Services;
@@ -23,6 +24,30 @@ public partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconExW(string lpszFile, int nIconIndex, IntPtr[]? phiconLarge, IntPtr[]? phiconSmall, uint nIcons);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHFILEINFOW
+    {
+        public IntPtr hIcon;
+        public int iIcon;
+        public uint dwAttributes;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szDisplayName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
+        public string szTypeName;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SHGetFileInfoW(string pszPath, uint dwFileAttributes, ref SHFILEINFOW psfi, uint cbFileInfo, uint uFlags);
+
+    private const uint SHGFI_ICON = 0x100;
+    private const uint SHGFI_LARGEICON = 0x0;
 
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
@@ -133,6 +158,22 @@ public partial class MainWindow : Window
                     Dispatcher.Invoke(Close);
                     return;
 
+                case "restart_self":
+                    Dispatcher.Invoke(() =>
+                    {
+                        string self = Environment.ProcessPath ?? Path.Combine(@"C:\Program Files\Qayd", "QaydUI.exe");
+                        if (File.Exists(self))
+                        {
+                            Process.Start(new ProcessStartInfo(self)
+                            {
+                                UseShellExecute = true,
+                                WorkingDirectory = Path.GetDirectoryName(self) ?? @"C:\Program Files\Qayd"
+                            });
+                        }
+                        Close();
+                    });
+                    return;
+
                 case "copy_text":
                 {
                     string text = root.TryGetProperty("text", out var t) ? (t.GetString() ?? "") : "";
@@ -150,17 +191,30 @@ public partial class MainWindow : Window
                     }
                     Dispatcher.Invoke(() => Clipboard.SetText(extPath));
 
-                    string[] chromeCandidates =
-                    [
-                        @"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                        @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
-                    ];
-                    string? chrome = chromeCandidates.FirstOrDefault(File.Exists);
-                    if (chrome is not null)
+                    string browser = root.TryGetProperty("browser", out var br) ? (br.GetString() ?? "auto").ToLowerInvariant() : "auto";
+                    string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    var browsers = new (string key, string[] paths, string url)[]
                     {
-                        Process.Start(new ProcessStartInfo(chrome, "chrome://extensions") { UseShellExecute = true });
+                        ("chrome", [@"C:\Program Files\Google\Chrome\Application\chrome.exe", @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"], "chrome://extensions"),
+                        ("edge", [@"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", @"C:\Program Files\Microsoft\Edge\Application\msedge.exe"], "edge://extensions"),
+                        ("brave", [@"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe", Path.Combine(localApp, @"BraveSoftware\Brave-Browser\Application\brave.exe")], "brave://extensions"),
+                        ("opera", [Path.Combine(localApp, @"Programs\Opera\opera.exe"), Path.Combine(localApp, @"Programs\Opera GX\opera.exe")], "opera://extensions"),
+                        ("vivaldi", [Path.Combine(localApp, @"Vivaldi\Application\vivaldi.exe"), @"C:\Program Files\Vivaldi\Application\vivaldi.exe"], "vivaldi://extensions")
+                    };
+
+                    bool launched = false;
+                    foreach (var b in browsers)
+                    {
+                        if (browser != "auto" && browser != b.key) continue;
+                        string? exe = b.paths.FirstOrDefault(File.Exists);
+                        if (exe is not null)
+                        {
+                            Process.Start(new ProcessStartInfo(exe, b.url) { UseShellExecute = true });
+                            launched = true;
+                            break;
+                        }
                     }
-                    else
+                    if (!launched)
                     {
                         Process.Start(new ProcessStartInfo("msedge.exe", "edge://extensions") { UseShellExecute = true });
                     }
@@ -237,7 +291,79 @@ public partial class MainWindow : Window
         }
     }
 
-    private sealed record InstalledAppEntry(string name, string exe, string path);
+    private sealed record InstalledAppEntry(string name, string exe, string path, string icon);
+
+    private static readonly Dictionary<string, string> _iconCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string ExtractIconDataUri(string? iconHint, string exePath)
+    {
+        string key = !string.IsNullOrWhiteSpace(iconHint) ? $"{iconHint}|{exePath}" : exePath;
+        lock (_iconCache)
+        {
+            if (_iconCache.TryGetValue(key, out string? cached)) return cached;
+        }
+
+        string dataUri = "";
+        IntPtr hIcon = IntPtr.Zero;
+        try
+        {
+            // Try iconHint first (e.g. "C:\app\app.ico,0" or "C:\app\app.exe,0"), then exePath
+            foreach (string? raw in new[] { iconHint, exePath })
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string candidate = raw.Trim().Trim('"');
+                int idx = 0;
+                int comma = candidate.LastIndexOf(',');
+                if (comma > 0)
+                {
+                    if (int.TryParse(candidate[(comma + 1)..].Trim(), out int parsed)) idx = parsed;
+                    candidate = candidate[..comma].Trim().Trim('"');
+                }
+                if (!File.Exists(candidate)) continue;
+
+                var large = new IntPtr[1];
+                uint extracted = ExtractIconExW(candidate, idx, large, null, 1);
+                if (extracted > 0 && large[0] != IntPtr.Zero)
+                {
+                    hIcon = large[0];
+                    break;
+                }
+
+                var sfi = new SHFILEINFOW();
+                IntPtr res = SHGetFileInfoW(candidate, 0, ref sfi, (uint)Marshal.SizeOf<SHFILEINFOW>(), SHGFI_ICON | SHGFI_LARGEICON);
+                if (res != IntPtr.Zero && sfi.hIcon != IntPtr.Zero)
+                {
+                    hIcon = sfi.hIcon;
+                    break;
+                }
+            }
+
+            if (hIcon != IntPtr.Zero)
+            {
+                var bmp = Imaging.CreateBitmapSourceFromHIcon(hIcon, Int32Rect.Empty, BitmapSizeOptions.FromWidthAndHeight(32, 32));
+                bmp.Freeze();
+                var enc = new PngBitmapEncoder();
+                enc.Frames.Add(BitmapFrame.Create(bmp));
+                using var ms = new MemoryStream();
+                enc.Save(ms);
+                dataUri = "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+            }
+        }
+        catch
+        {
+            dataUri = "";
+        }
+        finally
+        {
+            if (hIcon != IntPtr.Zero) DestroyIcon(hIcon);
+        }
+
+        lock (_iconCache)
+        {
+            _iconCache[key] = dataUri;
+        }
+        return dataUri;
+    }
 
     private static bool IsIgnoredExe(string exeLower)
     {
@@ -247,9 +373,9 @@ public partial class MainWindow : Window
 
     private static List<InstalledAppEntry> ScanInstalledApps()
     {
-        var map = new Dictionary<string, InstalledAppEntry>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, (string name, string exe, string path, string iconHint)>(StringComparer.OrdinalIgnoreCase);
 
-        void TryAdd(string? friendlyName, string? exePath)
+        void TryAdd(string? friendlyName, string? exePath, string? iconHint = null)
         {
             if (string.IsNullOrWhiteSpace(exePath)) return;
             exePath = exePath.Trim().Trim('"');
@@ -265,13 +391,15 @@ public partial class MainWindow : Window
                 ? Path.GetFileNameWithoutExtension(exe)
                 : friendlyName.Trim();
 
-            if (!map.ContainsKey(exeLower) || map[exeLower].name.Equals(Path.GetFileNameWithoutExtension(exe), StringComparison.OrdinalIgnoreCase))
+            if (!map.ContainsKey(exeLower) ||
+                map[exeLower].name.Equals(Path.GetFileNameWithoutExtension(exe), StringComparison.OrdinalIgnoreCase) ||
+                (string.IsNullOrWhiteSpace(map[exeLower].iconHint) && !string.IsNullOrWhiteSpace(iconHint)))
             {
-                map[exeLower] = new InstalledAppEntry(name, exe, exePath);
+                map[exeLower] = (name, exe, exePath, iconHint ?? "");
             }
         }
 
-        // 1. Scan Start Menu shortcuts (best friendly names -> exact exe!)
+        // 1. Scan Start Menu shortcuts (best friendly names -> exact exe + icon!)
         string[] menuDirs =
         [
             Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
@@ -292,7 +420,9 @@ public partial class MainWindow : Window
                         {
                             dynamic sc = shell.CreateShortcut(lnk);
                             string target = (string?)sc.TargetPath ?? "";
-                            TryAdd(Path.GetFileNameWithoutExtension(lnk), target);
+                            string iconLoc = (string?)sc.IconLocation ?? "";
+                            if (iconLoc.StartsWith(",")) iconLoc = "";
+                            TryAdd(Path.GetFileNameWithoutExtension(lnk), target, iconLoc);
                         }
                         catch { }
                     }
@@ -324,7 +454,7 @@ public partial class MainWindow : Window
                         string? icon = appKey.GetValue("DisplayIcon") as string;
                         if (!string.IsNullOrWhiteSpace(disp) && !string.IsNullOrWhiteSpace(icon))
                         {
-                            TryAdd(disp, icon);
+                            TryAdd(disp, icon, icon);
                         }
                     }
                     catch { }
@@ -342,7 +472,7 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrWhiteSpace(path) &&
                     !path.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
                 {
-                    TryAdd(proc.ProcessName, path);
+                    TryAdd(proc.ProcessName, path, path);
                 }
             }
             catch { }
@@ -350,6 +480,7 @@ public partial class MainWindow : Window
 
         return map.Values
             .OrderBy(a => a.name, StringComparer.CurrentCultureIgnoreCase)
+            .Select(a => new InstalledAppEntry(a.name, a.exe, a.path, ExtractIconDataUri(a.iconHint, a.path)))
             .ToList();
     }
 }

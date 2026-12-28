@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>قَيد — Qayd</title>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=11" />
 </head>
 <body>
   <!-- Optical Liquid Glass SVG Refraction Filter -->
@@ -34,8 +34,6 @@
       <div class="brand" id="dragZoneBrand">
         <img src="assets/app-icon.png" alt="قَيد" class="brand-icon-img" />
         <div class="brand-copy">
-          <img src="assets/logo-emerald.png" alt="قَيد" class="brand-wordmark wordmark-light" />
-          <img src="assets/logo-white.png" alt="قَيد" class="brand-wordmark wordmark-dark" />
           <span id="connPill" class="conn-pill">جاري الاتصال...</span>
         </div>
       </div>
@@ -46,6 +44,10 @@
         <button class="glass-chip icon-chip" id="sessionStatusBtn" title="الطلبات المعلّقة وحالة القفل">
           <span class="dot" id="sessionDot"></span>
           <span id="sessionLabel">الحماية مقفلة</span>
+        </button>
+        <button class="glass-chip circle-btn update-btn" id="checkUpdateBtn" title="التحقق من التحديثات" aria-label="التحقق من التحديثات">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span class="update-dot hidden" id="updateDot"></span>
         </button>
         <button class="glass-chip circle-btn" id="guideBtn" title="دليل البدء السريع" aria-label="دليل البدء السريع">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
@@ -64,208 +66,216 @@
     <!-- Offline Preview Banner (only shown if service not installed/connected) -->
     <div id="offlineBanner" class="glass-card banner hidden">
       <div>
-        <strong>وضع المعاينة:</strong> لم يُرصد محرك الحماية في الخلفية بعد. شغّل ملف التثبيت <code>Install-Qayd.bat</code> لتفعيل الحماية الفعلية على جهازك.
+        <strong>وضع المعاينة:</strong> لم يُرصد محرك الحماية في الخلفية بعد. شغّل ملف التثبيت <code>Qayd-Setup.exe</code> لتفعيل الحماية الفعلية على جهازك.
       </div>
       <button class="pill-btn soft" id="retryConnectBtn">إعادة المحاولة</button>
     </div>
 
+    <!-- Signed Update Available Banner -->
+    <div id="updateBanner" class="glass-card banner update-banner hidden">
+      <div>
+        <strong id="updateBannerTitle">يتوفر تحديث جديد</strong>
+        <span class="muted-small" id="updateBannerSub">تم التحقق من التوقيع الرقمي — تبقى جميع إعداداتك وشريك الأمان كما هي.</span>
+      </div>
+      <div class="inline-actions" style="margin:0;">
+        <button class="pill-btn soft sm" id="viewUpdateNotesBtn">عرض التعديلات</button>
+        <button class="pill-btn primary sm" id="bannerUpdateNowBtn">تحديث الآن</button>
+      </div>
+    </div>
+
     <!-- Main Scrollable Viewport -->
     <main class="viewport">
-      <!-- TAB 1: HOME -->
+      <!-- TAB 1: HOME (Organized into 3 Clean Sections) -->
       <section class="page active" data-page="home">
-        <div class="hero-grid">
-          <div class="glass-card hero-shield-card interactive-glass">
-            <div class="shield-ring-wrap">
-              <div class="shield-halo" id="shieldHalo"></div>
-              <div class="shield-ring" id="shieldRing">
-                <img src="assets/logo-emerald.png" alt="قَيد" class="hero-logo wordmark-light" />
-                <img src="assets/logo-white.png" alt="قَيد" class="hero-logo wordmark-dark" />
-              </div>
-            </div>
-            <div class="hero-text">
-              <span class="eyebrow" id="heroEyebrow">الحماية الفعّالة</span>
-              <h1 id="heroTitle">جهازك محمي وهادئ الآن</h1>
-              <p id="heroSubtitle">يتم تصفية المواقع والكلمات تلقائياً في الخلفية للحفاظ على صفاء ذهنك وتركيزك.</p>
-              <div class="hero-actions">
-                <button class="pill-btn primary" id="heroFocusBtn">بدء ساعة تركيز</button>
-                <button class="pill-btn soft" id="heroSaveBtn">حفظ التعديلات</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="stats-stack">
-            <div class="glass-card stat-card interactive-glass">
+        <!-- SECTION 1: CONTENT BLOCKING -->
+        <div class="glass-card group-card">
+          <div class="group-card-head">
+            <div class="group-title-wrap">
               <div class="stat-icon teal">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
               </div>
               <div>
-                <div class="stat-num" id="statStreak">0</div>
-                <div class="stat-label">أيام الثبات المستمر</div>
+                <h2>حظر المحتوى</h2>
+                <span class="muted-small">تصفية المواقع الضارة والبحث والمقاطع المشتّتة</span>
               </div>
             </div>
-            <div class="glass-card stat-card interactive-glass">
+            <button class="pill-btn soft sm" id="updateBlocklistBtn" title="تحديث قاعدة المواقع الإباحية المحلية">تحديث قاعدة المواقع</button>
+          </div>
+
+          <div class="group-rows">
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>تصفية المحتوى الإباحي</strong>
+                <span id="adultCountText">حجب المواقع الضارة تلقائياً قبل فتحها (+ DNS العائلي 1.1.1.3)</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swAdult" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر البحث عن الصور والفيديوهات</strong>
+                <span>يمنع تبويبات بحث الصور والفيديو في Google و Bing و DuckDuckGo و Yandex</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swImgVidSearch" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>البحث الآمن في Google و Bing</strong>
+                <span>تصفية نتائج البحث النصية والصور تلقائياً</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swSafeGoogle" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>البحث الآمن في YouTube</strong>
+                <span>فرض وضع التقييد وحجب الكلمات المحظورة داخل يوتيوب</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swSafeYouTube" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر YouTube Shorts</strong>
+                <span>إخفاء ومنع الفيديوهات القصيرة مع إبقاء يوتيوب العادي</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swShorts" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر Instagram Reels</strong>
+                <span>منع مقاطع الريلز وتصفحها المشتّت</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swReels" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر TikTok</strong>
+                <span>منع تيك توك على مستوى الشبكة والمتصفح</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swTikTok" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر قنوات واتساب</strong>
+                <span>إخفاء ومنع قسم القنوات في واتساب ويب والتطبيق</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swWaChannels" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر بحث تيليجرام</strong>
+                <span>يمنع البحث العام داخل تيليجرام ويب والتطبيق (وروابط t.me/s)</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swTgSearch" /><span></span></label>
+            </div>
+          </div>
+        </div>
+
+        <!-- SECTION 2: ADVANCED BLOCKING (incl. Multi-Browser Extension Setup) -->
+        <div class="glass-card group-card">
+          <div class="group-card-head">
+            <div class="group-title-wrap">
               <div class="stat-icon blue">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
               </div>
               <div>
-                <div class="stat-num" id="statBlocked">0</div>
-                <div class="stat-label">محاولات تم صدّها اليوم</div>
+                <h2>الحظر المتقدم</h2>
+                <span class="muted-small">حماية النظام ومنع التحايل وإدارة إضافة المتصفح</span>
               </div>
             </div>
-            <div class="glass-card stat-card interactive-glass clickable" id="extStatCard">
-              <div class="stat-icon amber" id="extIconWrap">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><line x1="21.17" y1="8" x2="12" y2="8"/><line x1="3.95" y1="6.06" x2="8.54" y2="14"/><line x1="10.88" y1="21.94" x2="15.46" y2="14"/></svg>
+          </div>
+
+          <div class="group-rows">
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>الحماية القصوى من الحذف</strong>
+                <span>تمنع إيقاف الخدمة أو حذف البرنامج إلا بموافقة شريك الأمان</span>
               </div>
-              <div class="stat-grow">
-                <div class="stat-title" id="statExtTitle">إضافة كروم</div>
-                <div class="stat-label" id="statExtSub">اضغط للربط في خطوة واحدة</div>
+              <label class="liquid-switch"><input type="checkbox" id="swStrict" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>منع المتصفحات غير المدعومة</strong>
+                <span>السماح فقط بالمتصفحات الخاضعة للمراقبة والحماية</span>
               </div>
-              <span class="mini-action" id="extLinkAction">ربط ←</span>
+              <label class="liquid-switch"><input type="checkbox" id="swBrowsers" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>حظر البرامج المثبّتة حديثاً</strong>
+                <span>يعتمد برامجك الحالية تلقائياً ويمنع أي برنامج جديد</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swBlockNewApps" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>منع التصفح الخفي (Incognito / InPrivate)</strong>
+                <span>إغلاق وضع التصفح الخاص في Chrome و Edge و Brave و Vivaldi</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swIncognito" /><span></span></label>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>قفل إضافة المتصفح ومنع حذفها</strong>
+                <span>يغلق صفحة الإضافات ويغلق المتصفح إذا أُزيلت إضافة قَيد</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swExtLock" /><span></span></label>
+            </div>
+
+            <div class="group-row ext-setup-row">
+              <div class="toggle-info">
+                <strong>
+                  إضافة المتصفح
+                  <span class="ext-status-pill" id="extStatusPill">غير متصلة</span>
+                </strong>
+                <span>تعمل على أغلب المتصفحات: Chrome · Edge · Brave · Opera · Vivaldi (ينسخ المسار ويفتح صفحة الإضافات)</span>
+              </div>
+              <div class="browser-link-btns">
+                <button type="button" class="pill-btn primary sm" data-ext-browser="chrome">Chrome</button>
+                <button type="button" class="pill-btn soft sm" data-ext-browser="edge">Edge</button>
+                <button type="button" class="pill-btn soft sm" data-ext-browser="brave">Brave</button>
+                <button type="button" class="pill-btn soft sm" data-ext-browser="opera">Opera</button>
+                <button type="button" class="pill-btn soft sm" data-ext-browser="vivaldi">Vivaldi</button>
+              </div>
+            </div>
+
+            <div class="group-row">
+              <div class="toggle-info">
+                <strong>إظهار شاشة الحظر <span class="free-pill">متاح دائماً</span></strong>
+                <span>أوقِفه لإغلاق الموقع أو البرنامج مباشرة بصمت بدون أي رسالة</span>
+              </div>
+              <label class="liquid-switch"><input type="checkbox" id="swShowBlockScreen" /><span></span></label>
             </div>
           </div>
         </div>
 
-        <!-- Chrome Extension Setup Helper Card (auto-hides once connected & locked) -->
-        <div class="glass-card action-banner hidden" id="extHelperBanner">
-          <div class="action-banner-copy">
-            <h3>خطوة أخيرة لحماية المتصفح بالكامل</h3>
-            <p>اضغط الزر بالأسفل ليتم نسخ مسار الإضافة وفتح صفحة كروم، ثم فعّل وضع المطور واضغط تحميل مجلد.</p>
-          </div>
-          <button class="pill-btn primary" id="linkChromeBtn">فتح كروم ونسخ المسار</button>
-        </div>
-
-        <h2 class="section-heading">الحمايات السريعة</h2>
-        <div class="toggle-grid">
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>تصفية المحتوى الإباحي</strong>
-              <span>حجب المواقع الضارة تلقائياً قبل فتحها</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swAdult" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>البحث الآمن في Google و Bing</strong>
-              <span>تصفية نتائج البحث الصورية والنصية</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swSafeGoogle" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>البحث الآمن في YouTube</strong>
-              <span>فرض وضع التقييد وحجب الكلمات المحظورة داخل يوتيوب</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swSafeYouTube" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>منع التصفح الخفي</strong>
-              <span>إغلاق وضع التصفح الخاص لتبقى الحماية مستمرة</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swIncognito" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>قفل إضافة كروم ومنع حذفها</strong>
-              <span>إغلاق صفحة الإضافات وإغلاق كروم إذا أُزيلت الإضافة</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swExtLock" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>منع المتصفحات غير المدعومة</strong>
-              <span>السماح فقط بالمتصفحات الخاضعة للمراقبة</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swBrowsers" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>الحماية القصوى من الحذف</strong>
-              <span>تمنع إيقاف الخدمة أو حذف البرنامج إلا بموافقة الشريك</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swStrict" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>حظر YouTube Shorts</strong>
-              <span>إخفاء ومنع الفيديوهات القصيرة مع إبقاء يوتيوب العادي</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swShorts" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>حظر Instagram Reels</strong>
-              <span>منع مقاطع الريلز وتصفحها المشتّت</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swReels" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>حظر TikTok</strong>
-              <span>منع تيك توك على مستوى الشبكة والمتصفح</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swTikTok" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass">
-            <div class="toggle-info">
-              <strong>حظر البرامج المثبّتة حديثاً</strong>
-              <span>يعتمد برامجك الحالية تلقائياً ويمنع أي برنامج جديد</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swBlockNewApps" /><span></span></label>
-          </div>
-
-          <div class="glass-card toggle-card interactive-glass free-toggle-card">
-            <div class="toggle-info">
-              <strong>إظهار شاشة الحظر <span class="free-pill">متاح دائماً</span></strong>
-              <span>أوقِفه لإغلاق الموقع أو البرنامج مباشرة بصمت بدون أي رسالة</span>
-            </div>
-            <label class="liquid-switch"><input type="checkbox" id="swShowBlockScreen" /><span></span></label>
-          </div>
-        </div>
-
-        <!-- Customizable Block Screen Message & Blocklist Feed -->
-        <div class="two-col" style="margin-top:16px;">
-          <div class="glass-card panel interactive-glass">
-            <div class="panel-head">
+        <!-- SECTION 3: CUSTOMIZE BLOCKED SCREEN (Sentence ONLY per user request) -->
+        <div class="glass-card group-card">
+          <div class="group-card-head">
+            <div class="group-title-wrap">
+              <div class="stat-icon violet">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+              </div>
               <div>
-                <h3>عبارة شاشة الحظر التحفيزية <span class="free-pill">متاح دائماً</span></h3>
-                <span class="muted-small">تظهر عندما يكون «إظهار شاشة الحظر» مفعّلاً</span>
+                <h2>تخصيص شاشة الحظر <span class="free-pill">متاح دائماً</span></h2>
+                <span class="muted-small">تغيير العبارة التحفيزية التي تظهر عند الحظر</span>
               </div>
-            </div>
-            <div class="field">
-              <input type="text" id="inpMotivational" placeholder="غضّ البصر راحة للقلب وصفاء للذهن..." />
-            </div>
-            <div class="inline-actions" style="margin-top:10px;">
-              <button class="pill-btn primary sm" id="saveQuoteBtn">حفظ العبارة</button>
             </div>
           </div>
 
-          <div class="glass-card panel interactive-glass">
-            <div class="panel-head">
-              <div>
-                <h3>قاعدة المواقع الإباحية المحلية</h3>
-                <span class="muted-small" id="adultCountText">جاري الحساب... (بالإضافة لـ DNS العائلي 1.1.1.3)</span>
-              </div>
-              <button class="pill-btn soft sm" id="updateBlocklistBtn">تحديث القائمة</button>
-            </div>
-            <p class="muted-small" style="line-height:1.6;">تُحمّل القائمة المفتوحة المصدر (<code>StevenBlack/hosts</code>) محلياً بصيغة آمنة وتُطبّق فوراً على مستوى النظام.</p>
-          </div>
-        </div>
-
-        <h2 class="section-heading">آخر المحاولات المصدودة</h2>
-        <div class="glass-card panel">
-          <div id="eventsListContainer" class="list-area">
-            <div class="empty-hint">لا توجد محاولات مسجّلة حتى الآن.</div>
+          <div class="quote-editor-row">
+            <input type="text" id="inpMotivational" placeholder="غضّ البصر راحة للقلب وصفاء للذهن..." />
+            <button class="pill-btn primary sm" id="saveQuoteBtn">حفظ العبارة</button>
           </div>
         </div>
       </section>
@@ -377,13 +387,33 @@
         </div>
 
         <div class="glass-card focus-now-card interactive-glass">
-          <div>
-            <span class="eyebrow">الوضع الفوري</span>
-            <h3 id="focusNowTitle">التركيز العميق غير مفعّل الآن</h3>
-            <p>فعّله فوراً لإبعاد المتصفحات والبرامج المشتّتة مؤقتاً أثناء عملك أو دراستك.</p>
+          <div class="focus-now-main">
+            <div class="focus-now-copy">
+              <span class="eyebrow">الوضع الفوري</span>
+              <h3 id="focusNowTitle">التركيز العميق غير مفعّل الآن</h3>
+              <p id="focusNowDesc">فعّله فوراً لإبعاد المتصفحات والبرامج المشتّتة مؤقتاً أثناء عملك أو دراستك (ساعة افتراضياً).</p>
+            </div>
+            <div class="focus-btns">
+              <div class="focus-countdown hidden" id="focusCountdown">60:00</div>
+              <label class="liquid-switch lg"><input type="checkbox" id="swFocusForce" /><span></span></label>
+            </div>
           </div>
-          <div class="focus-btns">
-            <label class="liquid-switch lg"><input type="checkbox" id="swFocusForce" /><span></span></label>
+
+          <div class="focus-duration-bar" id="focusDurationBar">
+            <span class="focus-dur-label">مدة التركيز العميق:</span>
+            <div class="delay-pills focus-dur-pills" id="focusDurPills">
+              <button type="button" class="delay-pill" data-mins="15">15 دقيقة</button>
+              <button type="button" class="delay-pill" data-mins="30">30 دقيقة</button>
+              <button type="button" class="delay-pill active" data-mins="60">ساعة</button>
+              <button type="button" class="delay-pill" data-mins="90">ساعة ونصف</button>
+              <button type="button" class="delay-pill" data-mins="120">ساعتان</button>
+            </div>
+            <div class="focus-custom-dur">
+              <input type="number" id="inpFocusCustomMins" min="1" max="1440" value="60" />
+              <span>دقيقة</span>
+              <button type="button" class="pill-btn soft sm" id="applyFocusDurBtn">تطبيق</button>
+            </div>
+            <span class="muted-small focus-dur-note" id="focusDurNote">يمكنك تعديل المدة بحرية بدون إذن الشريك طالما الوضع غير مفعّل.</span>
           </div>
         </div>
 
@@ -509,8 +539,8 @@
         <!-- Partner Tamper Alerts -->
         <div class="glass-card toggle-card interactive-glass" style="margin-bottom:16px;">
           <div class="toggle-info">
-            <strong>تنبيه الشريك عند محاولة العبث بالحماية</strong>
-            <span>يرسل بريداً تلقائياً لشريكك عند رصد أمر لإيقاف الخدمة أو تعديل ملفاتها</span>
+            <strong>تنبيه الشريك عند محاولة العبث أو 3 مخالفات خلال دقيقتين</strong>
+            <span>يرسل بريداً تلقائياً لشريكك عند محاولة إيقاف الخدمة أو رصد 3 مخالفات خلال دقيقتين</span>
           </div>
           <label class="liquid-switch"><input type="checkbox" id="swTamperAlert" /><span></span></label>
         </div>
@@ -601,9 +631,40 @@
     </div>
   </div>
 
+  <!-- Signed Auto-Update Modal Sheet -->
+  <div class="modal-backdrop hidden" id="updateModalBackdrop">
+    <div class="glass-card modal-card update-modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="updModalTitle">تحديث جديد متوفر</h3>
+          <span class="muted-small" id="updVersionJump">v2.1.0</span>
+        </div>
+        <button class="glass-chip circle-btn sm" id="updCloseBtn">×</button>
+      </div>
+      <div class="upd-security-badge">
+        <span>✓</span> توقيع رقمي موثّق (ECDSA P-256) · بدون حذف وبدون إذن الشريك
+      </div>
+      <div class="upd-notes-label">التعديلات والتحديثات الجديدة:</div>
+      <div class="upd-notes-box" id="updNotesBox"></div>
+      <div class="upd-progress-wrap hidden" id="updProgressWrap">
+        <div class="upd-progress-head">
+          <span id="updProgressStage">جاري التحضير...</span>
+          <strong id="updProgressPct">0%</strong>
+        </div>
+        <div class="upd-progress-track">
+          <div class="upd-progress-fill" id="updProgressFill"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="pill-btn soft" id="updLaterBtn">لاحقاً</button>
+        <button class="pill-btn primary" id="updInstallBtn">تحديث الآن</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=11"></script>
 </body>
 </html>

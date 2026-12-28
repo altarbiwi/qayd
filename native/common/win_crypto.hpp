@@ -9,6 +9,7 @@
 #include <wincrypt.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
@@ -197,6 +198,49 @@ inline std::string ComputeFileSha256Hex(const std::wstring& path) {
     }
     CloseHandle(hFile);
     return ok ? ToHex(digest) : "";
+}
+
+// Verifies an ECDSA P-256 signature (raw 64-byte IEEE P1363 r||s, Base64-encoded)
+// against SHA-256(data) using a raw 64-byte big-endian public key (X||Y).
+inline bool VerifyEcdsaP256Signature(const void* data,
+                                     size_t len,
+                                     const std::string& sigBase64,
+                                     const std::array<uint8_t, 64>& pubXY) {
+    // Strip whitespace from Base64 signature string
+    std::string cleanSig;
+    cleanSig.reserve(sigBase64.size());
+    for (char c : sigBase64) {
+        if (c != ' ' && c != '\r' && c != '\n' && c != '\t') cleanSig.push_back(c);
+    }
+    auto sig = Base64Decode(cleanSig);
+    if (sig.size() != 64) return false;
+
+    auto digest = Sha256(data, len);
+    if (digest.size() != 32) return false;
+
+    std::array<uint8_t, 72> blob{};
+    BCRYPT_ECCKEY_BLOB hdr{};
+    hdr.dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+    hdr.cbKey = 32;
+    std::memcpy(blob.data(), &hdr, sizeof(hdr));
+    std::memcpy(blob.data() + sizeof(hdr), pubXY.data(), 64);
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    bool valid = false;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptImportKeyPair(hAlg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &hKey,
+                                blob.data(), static_cast<ULONG>(blob.size()), 0) == 0) {
+            NTSTATUS st = BCryptVerifySignature(
+                hKey, nullptr,
+                digest.data(), static_cast<ULONG>(digest.size()),
+                sig.data(), static_cast<ULONG>(sig.size()), 0);
+            valid = (st == 0);
+            BCryptDestroyKey(hKey);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    return valid;
 }
 
 } // namespace qayd::crypto

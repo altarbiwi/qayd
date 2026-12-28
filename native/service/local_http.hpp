@@ -98,6 +98,9 @@ private:
         obj["blockYouTubeShorts"] = cfg_.blockYouTubeShorts;
         obj["blockInstagramReels"] = cfg_.blockInstagramReels;
         obj["blockTikTok"] = cfg_.blockTikTok;
+        obj["blockImageVideoSearch"] = cfg_.blockImageVideoSearch;
+        obj["blockWhatsAppChannels"] = cfg_.blockWhatsAppChannels;
+        obj["blockTelegramSearch"] = cfg_.blockTelegramSearch;
         obj["showBlockScreen"] = cfg_.showBlockScreen;
         obj["motivationalMessage"] = cfg_.motivationalMessage;
 

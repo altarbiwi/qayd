@@ -259,9 +259,11 @@ inline void EnforceBrowserPolicies(bool blockDoH, bool enforceSafeSearch, bool d
                                    const std::wstring& forcedExtEntryChromeEdge = L"") {
     const wchar_t* chromeKey = L"SOFTWARE\\Policies\\Google\\Chrome";
     const wchar_t* edgeKey = L"SOFTWARE\\Policies\\Microsoft\\Edge";
+    const wchar_t* braveKey = L"SOFTWARE\\Policies\\BraveSoftware\\Brave";
+    const wchar_t* vivaldiKey = L"SOFTWARE\\Policies\\Vivaldi";
     const wchar_t* firefoxKey = L"SOFTWARE\\Policies\\Mozilla\\Firefox";
 
-    for (const wchar_t* k : { chromeKey, edgeKey }) {
+    for (const wchar_t* k : { chromeKey, edgeKey, braveKey, vivaldiKey }) {
         if (blockDoH) {
             SetPolicyString(k, L"DnsOverHttpsMode", L"off");
             SetPolicyDword(k, L"BuiltInDnsClientEnabled", 0);
@@ -271,10 +273,10 @@ inline void EnforceBrowserPolicies(bool blockDoH, bool enforceSafeSearch, bool d
             SetPolicyDword(k, L"BrowserAddPersonEnabled", 0);
         }
         if (disableIncognito) {
-            if (wcsstr(k, L"Chrome") != nullptr) {
-                SetPolicyDword(k, L"IncognitoModeAvailability", 1);
-            } else {
+            if (wcsstr(k, L"Edge") != nullptr) {
                 SetPolicyDword(k, L"InPrivateModeAvailability", 1);
+            } else {
+                SetPolicyDword(k, L"IncognitoModeAvailability", 1);
             }
         } else {
             DeletePolicyValue(k, L"IncognitoModeAvailability");
@@ -290,6 +292,10 @@ inline void EnforceBrowserPolicies(bool blockDoH, bool enforceSafeSearch, bool d
             SetPolicyString(blocklistKey.c_str(), L"5", L"edge://extensions/*");
             SetPolicyString(blocklistKey.c_str(), L"6", L"chrome://policy");
             SetPolicyString(blocklistKey.c_str(), L"7", L"edge://policy");
+            SetPolicyString(blocklistKey.c_str(), L"8", L"brave://extensions");
+            SetPolicyString(blocklistKey.c_str(), L"9", L"brave://extensions/*");
+            SetPolicyString(blocklistKey.c_str(), L"10", L"vivaldi://extensions");
+            SetPolicyString(blocklistKey.c_str(), L"11", L"opera://extensions");
         } else {
             DeletePolicySubkey(blocklistKey.c_str());
         }

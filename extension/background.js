@@ -12,6 +12,9 @@ let cachedRules = {
   blockYouTubeShorts: false,
   blockInstagramReels: false,
   blockTikTok: false,
+  blockImageVideoSearch: false,
+  blockWhatsAppChannels: false,
+  blockTelegramSearch: false,
   showBlockScreen: true,
   motivationalMessage: "غضّ البصر راحة للقلب وصفاء للذهن — أنت أقوى من هذه اللحظة.",
   blockedDomains: [],
@@ -106,6 +109,36 @@ function checkUrlViolation(urlStr) {
     return { reason: "blocked_tiktok", detail: "TikTok" };
   }
 
+  // 0b. Image & Video Search tabs across Google/Bing/DuckDuckGo/Yahoo/Yandex
+  if (cachedRules.blockImageVideoSearch) {
+    try {
+      const u = new URL(urlStr);
+      const q = u.searchParams;
+      const tbm = (q.get("tbm") || "").toLowerCase();
+      const udm = (q.get("udm") || "").toLowerCase();
+      const iax = (q.get("iax") || "").toLowerCase();
+      if ((host.includes("google.") && (tbm === "isch" || tbm === "vid" || udm === "2" || udm === "7" || pathLower === "/imghp" || pathLower === "/videohp")) ||
+          (host.includes("bing.com") && (pathLower.startsWith("/images/search") || pathLower.startsWith("/videos/search"))) ||
+          (host.includes("duckduckgo.com") && (iax === "images" || iax === "videos")) ||
+          ((host.startsWith("images.search.yahoo.") || host.startsWith("video.search.yahoo."))) ||
+          (host.includes("yandex.") && (pathLower.startsWith("/images") || pathLower.startsWith("/video")))) {
+        return { reason: "blocked_image_video_search", detail: host };
+      }
+    } catch {}
+  }
+
+  // 0c. WhatsApp Channels
+  if (cachedRules.blockWhatsAppChannels &&
+      (host === "whatsapp.com" || host.endsWith(".whatsapp.com")) &&
+      pathLower.startsWith("/channel")) {
+    return { reason: "blocked_whatsapp_channels", detail: "WhatsApp Channels" };
+  }
+
+  // 0d. Telegram public channel search previews (t.me/s/...)
+  if (cachedRules.blockTelegramSearch && host === "t.me" && pathLower.startsWith("/s/")) {
+    return { reason: "blocked_telegram_search", detail: "Telegram Search" };
+  }
+
   // 1. Check blocked domains
   for (const d of (cachedRules.blockedDomains || [])) {
     if (hostMatches(host, d)) {
@@ -197,6 +230,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       youtubeSafeSearch: cachedRules.youtubeSafeSearch,
       blockYouTubeShorts: !!cachedRules.blockYouTubeShorts,
       blockInstagramReels: !!cachedRules.blockInstagramReels,
+      blockImageVideoSearch: !!cachedRules.blockImageVideoSearch,
+      blockWhatsAppChannels: !!cachedRules.blockWhatsAppChannels,
+      blockTelegramSearch: !!cachedRules.blockTelegramSearch,
       keywords: getEffectiveKeywordsForHost(host),
       host
     });

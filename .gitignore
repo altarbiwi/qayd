@@ -17,6 +17,7 @@ events.json
 *.pem
 *.crx
 *.key
+secrets/
 *.log
 uninstall_authorized.flag
 

@@ -8,6 +8,7 @@
 #include "../common/config_model.hpp"
 #include "../common/config_serializer.hpp"
 #include "../common/json_lite.hpp"
+#include "../common/version.hpp"
 #include "../common/win_crypto.hpp"
 #include "accountability.hpp"
 #include "dns_proxy.hpp"
@@ -16,12 +17,16 @@
 #include "pipe_ipc.hpp"
 #include "smtp_mailer.hpp"
 #include "tamper_guard.hpp"
+#include "update_manager.hpp"
 
 #include <atomic>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -48,7 +53,134 @@ qayd::dns::DnsProxy g_dnsProxy;
 qayd::http::LocalRulesServer g_httpServer;
 qayd::accountability::AccountabilityManager g_accMgr;
 qayd::events::EventLog g_eventLog;
+qayd::updater::UpdateManager g_updater;
 std::atomic<uint64_t> g_lastTamperEmailTickMs{ 0 };
+std::atomic<uint64_t> g_lastViolationEmailTickMs{ 0 };
+
+struct ViolationStamp {
+    uint64_t tickMs = 0;
+    std::string source;
+    std::string reason;
+    std::string detail;
+    std::string dedupKey;
+};
+std::mutex g_violationMu;
+std::deque<ViolationStamp> g_recentViolations;
+
+std::string BaseDomainForDedup(const std::string& input) {
+    std::string s = qayd::model::NormalizeHost(input);
+    size_t lastDot = s.rfind('.');
+    if (lastDot == std::string::npos || lastDot == 0) return s;
+    size_t prevDot = s.rfind('.', lastDot - 1);
+    return (prevDot == std::string::npos) ? s : s.substr(prevDot + 1);
+}
+
+void SendPartnerEmailAsync(const qayd::model::ShieldConfig& cfg,
+                           const std::string& subject,
+                           const std::string& body) {
+    if (!cfg.notifyPartnerOnTamper || !cfg.accountability.emailVerified ||
+        cfg.accountability.partnerEmail.empty()) {
+        return;
+    }
+    std::thread([cfg, subject, body]() {
+        qayd::smtp::EmailRequest mail;
+        mail.smtpHost = cfg.accountability.smtpHost;
+        mail.smtpPort = cfg.accountability.smtpPort;
+        mail.username = cfg.accountability.smtpUsername;
+        mail.password = qayd::crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
+        mail.useTls = cfg.accountability.smtpUseTls;
+        mail.fromEmail = cfg.accountability.smtpUsername;
+        mail.toEmail = cfg.accountability.partnerEmail;
+        mail.subjectUtf8 = subject;
+        mail.bodyUtf8 = body;
+        qayd::smtp::SendEmail(mail);
+    }).detach();
+}
+
+void HandleEventAndPartnerAlert(const std::string& source,
+                                const std::string& reason,
+                                const std::string& detail) {
+    g_eventLog.Record(source, reason, detail);
+
+    qayd::model::ShieldConfig cfg;
+    {
+        std::lock_guard lk(g_cfgMu);
+        cfg = g_config;
+    }
+    if (!cfg.notifyPartnerOnTamper || !cfg.accountability.emailVerified ||
+        cfg.accountability.partnerEmail.empty()) {
+        return;
+    }
+
+    uint64_t nowTick = GetTickCount64();
+
+    // 1. Immediate alert on tamper attempt (5-minute cooldown)
+    if (source == "tamper") {
+        uint64_t prev = g_lastTamperEmailTickMs.load();
+        if (prev == 0 || (nowTick - prev) >= 300000ULL) {
+            g_lastTamperEmailTickMs.store(nowTick);
+            std::string body =
+                "السلام عليكم،\n\n"
+                "رصد برنامج قَيد محاولة للعبث بالحماية أو إيقاف الخدمة على الجهاز (" +
+                cfg.accountability.deviceId + ") وتم إحباطها تلقائياً.\n"
+                "التفاصيل: " + reason + " — " + detail + "\n";
+            SendPartnerEmailAsync(cfg, "قَيد (Qayd) — تنبيه محاولة عبث بالحماية", body);
+        }
+        return;
+    }
+
+    // 2. Violation alert when 3 or more violations happen within 2 minutes (120s)
+    constexpr uint64_t kWindowMs = 120000ULL;
+    constexpr uint64_t kCooldownMs = 300000ULL;
+    std::string dedupKey = (source == "dns")
+                               ? ("dns:" + BaseDomainForDedup(detail))
+                               : (source + ":" + reason + ":" + detail);
+
+    std::vector<ViolationStamp> snapshot;
+    {
+        std::lock_guard lk(g_violationMu);
+        while (!g_recentViolations.empty() &&
+               (nowTick - g_recentViolations.front().tickMs) > kWindowMs) {
+            g_recentViolations.pop_front();
+        }
+
+        // Collapse duplicate DNS CDN subdomains / identical burst within 10s
+        bool isBurstDup = false;
+        for (auto it = g_recentViolations.rbegin(); it != g_recentViolations.rend(); ++it) {
+            if ((nowTick - it->tickMs) <= 10000ULL && it->dedupKey == dedupKey) {
+                isBurstDup = true;
+                break;
+            }
+        }
+        if (!isBurstDup) {
+            g_recentViolations.push_back({ nowTick, source, reason, detail, dedupKey });
+        }
+
+        if (g_recentViolations.size() >= 3) {
+            uint64_t prevAlert = g_lastViolationEmailTickMs.load();
+            if (prevAlert == 0 || (nowTick - prevAlert) >= kCooldownMs) {
+                g_lastViolationEmailTickMs.store(nowTick);
+                snapshot.assign(g_recentViolations.begin(), g_recentViolations.end());
+                g_recentViolations.clear();
+            }
+        }
+    }
+
+    if (!snapshot.empty()) {
+        std::string body =
+            "السلام عليكم،\n\n"
+            "رصد برنامج قَيد (" + std::to_string(snapshot.size()) +
+            ") مخالفات خلال أقل من دقيقتين على الجهاز (" +
+            cfg.accountability.deviceId + "):\n\n";
+        for (size_t i = 0; i < snapshot.size(); ++i) {
+            body += std::to_string(i + 1) + ". " + snapshot[i].reason;
+            if (!snapshot[i].detail.empty()) body += " — " + snapshot[i].detail;
+            body += "\n";
+        }
+        body += "\nيمكنك التواصل مع صاحب الجهاز للاطمئنان ومساندته.\n";
+        SendPartnerEmailAsync(cfg, "قَيد (Qayd) — تنبيه رصد 3 مخالفات خلال دقيقتين", body);
+    }
+}
 
 void EnsureDataFiles() {
     fs::create_directories(kDataDir);
@@ -151,6 +283,7 @@ qayd::json::Object BuildStatus() {
     auto cfg = GetConfigCopy();
     qayd::json::Object st;
     st["serviceRunning"] = true;
+    st["appVersion"] = qayd::version::kQaydVersion;
     st["dnsProxyRunning"] = g_dnsProxy.IsRunning();
     st["protectionEnabled"] = cfg.protectionEnabled;
     st["strictTamperLock"] = cfg.strictTamperLock;
@@ -207,15 +340,16 @@ DWORD WINAPI ServiceCtrlHandlerEx(DWORD ctrl, DWORD, LPVOID, LPVOID) {
 }
 
 void RunCoreLoop(bool isService) {
+    qayd::updater::UpdateManager::CleanupOldFiles();
     EnsureDataFiles();
     g_accMgr.LoadPendingChallenges();
     g_eventLog.Load();
 
     g_dnsProxy.SetBlockedCallback([](const std::string& domain) {
-        g_eventLog.Record("dns", "موقع محظور", domain);
+        HandleEventAndPartnerAlert("dns", "موقع محظور", domain);
     });
     g_httpServer.SetEventCallback([](const std::string& source, const std::string& reason, const std::string& detail) {
-        g_eventLog.Record(source, reason, detail);
+        HandleEventAndPartnerAlert(source, reason, detail);
     });
 
     g_dnsProxy.Start();
@@ -233,8 +367,21 @@ void RunCoreLoop(bool isService) {
         []() -> size_t {
             g_dnsProxy.UpdateConfig(GetConfigCopy(), kAdultListPath);
             return g_dnsProxy.GetBlockedDomainCount();
-        });
+        },
+        HandleEventAndPartnerAlert,
+        &g_updater);
     pipeServer.Start();
+
+    // Background update checker: checks once 15s after boot, then every 12 hours (NEVER auto-installs!)
+    std::thread([]() {
+        Sleep(15000);
+        while (!g_uninstallAuthorized.load()) {
+            g_updater.CheckForUpdate();
+            for (int i = 0; i < 12 * 60 && !g_uninstallAuthorized.load(); ++i) {
+                Sleep(60000);
+            }
+        }
+    }).detach();
 
     if (isService) {
         qayd::acl::ConfigureServiceRecovery(kServiceName);
@@ -254,31 +401,22 @@ void RunCoreLoop(bool isService) {
         if (g_uninstallAuthorized.load()) break;
 
         auto cfg = GetConfigCopy();
+
+        // Auto-expire timed Deep Focus when its duration ends
+        if (cfg.focusModeForceEnabled && cfg.focusActiveUntilEpoch > 0) {
+            uint64_t nowEp = qayd::accountability::AccountabilityManager::NowEpochSec();
+            if (nowEp >= cfg.focusActiveUntilEpoch) {
+                cfg.focusModeForceEnabled = false;
+                cfg.focusActiveUntilEpoch = 0;
+                ApplyConfig(cfg, true);
+            }
+        }
+
         if (isService) {
             if (cfg.strictTamperLock) {
                 bool killed = qayd::tamper::EnforceAntiTamperProcesses(true);
                 if (killed) {
-                    g_eventLog.Record("tamper", "محاولة إيقاف أو عبث بالخدمة", "تم إحباط الأمر تلقائياً");
-                    uint64_t nowTick = GetTickCount64();
-                    uint64_t prev = g_lastTamperEmailTickMs.load();
-                    if (cfg.notifyPartnerOnTamper && cfg.accountability.emailVerified &&
-                        (prev == 0 || nowTick - prev > 600000ULL)) {
-                        g_lastTamperEmailTickMs.store(nowTick);
-                        std::thread([cfg]() {
-                            qayd::smtp::EmailRequest mail;
-                            mail.smtpHost = cfg.accountability.smtpHost;
-                            mail.smtpPort = cfg.accountability.smtpPort;
-                            mail.username = cfg.accountability.smtpUsername;
-                            mail.password = qayd::crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
-                            mail.useTls = cfg.accountability.smtpUseTls;
-                            mail.fromEmail = cfg.accountability.smtpUsername;
-                            mail.toEmail = cfg.accountability.partnerEmail;
-                            mail.subjectUtf8 = "قَيد (Qayd) — تنبيه محاولة عبث بالحماية";
-                            mail.bodyUtf8 = "السلام عليكم،\n\nرصد برنامج قَيد محاولة لإيقاف الخدمة أو تعديل ملفات الحماية على الجهاز (" +
-                                            cfg.accountability.deviceId + ") وتم إحباطها تلقائياً.\n";
-                            qayd::smtp::SendEmail(mail);
-                        }).detach();
-                    }
+                    HandleEventAndPartnerAlert("tamper", "محاولة إيقاف أو عبث بالخدمة", "تم إحباط الأمر تلقائياً");
                 }
             }
             if ((tickCount % 3) == 0) {

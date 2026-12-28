@@ -54,6 +54,8 @@ New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
 
 Get-ChildItem -Path $dist | Where-Object {
     $_.Name -ne "Qayd-Setup.exe" -and
+    $_.Name -ne "release" -and
+    $_.Name -ne "ui_tmp" -and
     $_.Name -notmatch "^ShieldHero" -and
     $_.Extension -notin @(".bat", ".ps1", ".pdb")
 } | ForEach-Object {

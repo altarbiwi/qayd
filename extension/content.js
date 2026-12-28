@@ -9,6 +9,9 @@
   let youtubeSafeSearch = true;
   let blockYouTubeShorts = false;
   let blockInstagramReels = false;
+  let blockImageVideoSearch = false;
+  let blockWhatsAppChannels = false;
+  let blockTelegramSearch = false;
   let scanScheduled = false;
 
   function loadRules() {
@@ -21,6 +24,9 @@
           youtubeSafeSearch = resp.youtubeSafeSearch !== false;
           blockYouTubeShorts = !!resp.blockYouTubeShorts;
           blockInstagramReels = !!resp.blockInstagramReels;
+          blockImageVideoSearch = !!resp.blockImageVideoSearch;
+          blockWhatsAppChannels = !!resp.blockWhatsAppChannels;
+          blockTelegramSearch = !!resp.blockTelegramSearch;
           effectiveKeywords = Array.isArray(resp.keywords) ? resp.keywords : [];
           scanPageNow();
         }
@@ -81,6 +87,20 @@
       });
     }
 
+    if (blockWhatsAppChannels && host.includes("web.whatsapp.com")) {
+      document.querySelectorAll('[aria-label="Channels"], [aria-label="القنوات"], [title="Channels"], [title="القنوات"], button[data-navbar-item-id="newsletter"]').forEach((el) => {
+        el.style.display = "none";
+      });
+    }
+
+    if (blockImageVideoSearch) {
+      if (host.includes("google.")) {
+        document.querySelectorAll('a[href*="tbm=isch"], a[href*="tbm=vid"], a[href*="udm=2"], a[href*="udm=7"]').forEach((el) => {
+          el.style.display = "none";
+        });
+      }
+    }
+
     if (!youtubeSafeSearch || !host.includes("youtube.com")) return;
     const params = new URLSearchParams(window.location.search);
     const searchQuery = params.get("search_query") || "";
@@ -119,6 +139,19 @@
   document.addEventListener("input", (e) => {
     const target = e.target;
     if (!target || typeof target.value !== "string") return;
+
+    const host = window.location.hostname.toLowerCase();
+    if (blockTelegramSearch && host.includes("web.telegram.org")) {
+      const ph = ((target.getAttribute("placeholder") || "") + " " + (target.getAttribute("aria-label") || "")).toLowerCase();
+      if (target.classList.contains("input-search-input") || ph.includes("search") || ph.includes("بحث")) {
+        if (target.value.trim().length > 0) {
+          target.value = "";
+          triggerBlock("blocked_telegram_search", "Telegram Web Search");
+          return;
+        }
+      }
+    }
+
     const match = findKeywordMatch(target.value);
     if (match) {
       target.value = "";

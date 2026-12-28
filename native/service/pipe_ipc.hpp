@@ -16,6 +16,7 @@
 #include "blocklist_updater.hpp"
 #include "event_log.hpp"
 #include "smtp_mailer.hpp"
+#include "update_manager.hpp"
 
 #include <atomic>
 #include <functional>
@@ -33,6 +34,7 @@ public:
     using StatusGetter = std::function<json::Object()>;
     using UninstallPreparer = std::function<bool()>;
     using BlocklistReloader = std::function<size_t()>;
+    using EventNotifier = std::function<void(const std::string& source, const std::string& reason, const std::string& detail)>;
 
     PipeServer(accountability::AccountabilityManager& acc,
                events::EventLog& eventLog,
@@ -40,14 +42,18 @@ public:
                ConfigUpdater updateCfg,
                StatusGetter getStatus,
                UninstallPreparer prepareUninstall,
-               BlocklistReloader reloadBlocklist)
+               BlocklistReloader reloadBlocklist,
+               EventNotifier onEvent = nullptr,
+               updater::UpdateManager* updaterMgr = nullptr)
         : acc_(acc),
           eventLog_(eventLog),
           getCfg_(std::move(getCfg)),
           updateCfg_(std::move(updateCfg)),
           getStatus_(std::move(getStatus)),
           prepareUninstall_(std::move(prepareUninstall)),
-          reloadBlocklist_(std::move(reloadBlocklist)) {}
+          reloadBlocklist_(std::move(reloadBlocklist)),
+          onEvent_(std::move(onEvent)),
+          updaterMgr_(updaterMgr) {}
 
     ~PipeServer() { Stop(); }
 
@@ -74,6 +80,8 @@ private:
     StatusGetter getStatus_;
     UninstallPreparer prepareUninstall_;
     BlocklistReloader reloadBlocklist_;
+    EventNotifier onEvent_;
+    updater::UpdateManager* updaterMgr_ = nullptr;
     std::atomic<bool> running_{ false };
     std::thread worker_;
     std::mutex verifiedMu_;
@@ -124,6 +132,9 @@ private:
         if (oldCfg.blockYouTubeShorts && !newCfg.blockYouTubeShorts) return false;
         if (oldCfg.blockInstagramReels && !newCfg.blockInstagramReels) return false;
         if (oldCfg.blockTikTok && !newCfg.blockTikTok) return false;
+        if (oldCfg.blockImageVideoSearch && !newCfg.blockImageVideoSearch) return false;
+        if (oldCfg.blockWhatsAppChannels && !newCfg.blockWhatsAppChannels) return false;
+        if (oldCfg.blockTelegramSearch && !newCfg.blockTelegramSearch) return false;
         if (oldCfg.notifyPartnerOnTamper && !newCfg.notifyPartnerOnTamper) return false;
         // NOTE: showBlockScreen & motivationalMessage are ALWAYS freely changeable without partner approval!
         if (!isSuperset(oldCfg.blockedDomains, newCfg.blockedDomains)) return false;
@@ -152,11 +163,26 @@ private:
         if (field == "blockUnsupportedBrowsers") { cfg.blockUnsupportedBrowsers = val; return true; }
         if (field == "enforceExtensionLock") { cfg.enforceExtensionLock = val; return true; }
         if (field == "disableIncognito") { cfg.disableIncognito = val; return true; }
-        if (field == "focusModeForceEnabled") { cfg.focusModeForceEnabled = val; return true; }
+        if (field == "focusModeForceEnabled") {
+            cfg.focusModeForceEnabled = val;
+            if (val) {
+                int mins = cfg.focusDefaultMinutes;
+                if (mins < 1) mins = 60;
+                if (mins > 1440) mins = 1440;
+                uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+                cfg.focusActiveUntilEpoch = nowEp + static_cast<uint64_t>(mins) * 60ULL;
+            } else {
+                cfg.focusActiveUntilEpoch = 0;
+            }
+            return true;
+        }
         if (field == "blockNewApps") { cfg.blockNewApps = val; return true; }
         if (field == "blockYouTubeShorts") { cfg.blockYouTubeShorts = val; return true; }
         if (field == "blockInstagramReels") { cfg.blockInstagramReels = val; return true; }
         if (field == "blockTikTok") { cfg.blockTikTok = val; return true; }
+        if (field == "blockImageVideoSearch") { cfg.blockImageVideoSearch = val; return true; }
+        if (field == "blockWhatsAppChannels") { cfg.blockWhatsAppChannels = val; return true; }
+        if (field == "blockTelegramSearch") { cfg.blockTelegramSearch = val; return true; }
         if (field == "notifyPartnerOnTamper") { cfg.notifyPartnerOnTamper = val; return true; }
         if (field == "showBlockScreen") { cfg.showBlockScreen = val; return true; }
         return false;
@@ -219,6 +245,10 @@ private:
         }
         if (op == "SET_BOOL_TRUE") {
             std::string field = payload.Get("field").AsString();
+            if (field == "focusModeForceEnabled" && payload.Get("durationMinutes").IsInt()) {
+                int mins = static_cast<int>(payload.Get("durationMinutes").AsInt(60));
+                if (mins >= 1 && mins <= 1440) cfg.focusDefaultMinutes = mins;
+            }
             if (!SetBoolField(cfg, field, true)) { outErr = "Unknown setting field"; return false; }
             return true;
         }
@@ -351,6 +381,13 @@ private:
                 cfg.accountability.smtpPort = static_cast<uint16_t>(sPort);
                 if (!sPass.empty()) cfg.accountability.smtpPasswordEncB64 = crypto::DpapiProtectString(sPass);
                 if (!same) cfg.accountability.emailVerified = false;
+                if (!cfg.accountability.partnerEmail.empty()) {
+                    std::lock_guard lk(verifiedMu_);
+                    if (lastVerifiedPartnerEmail_ == cfg.accountability.partnerEmail &&
+                        lastVerifiedSmtpUser_ == cfg.accountability.smtpUsername) {
+                        cfg.accountability.emailVerified = true;
+                    }
+                }
             }
             std::string newPin = payload.Get("partnerPinPlain").AsString();
             if (!newPin.empty()) {
@@ -435,6 +472,28 @@ private:
             return json::Dump(json::Value(std::move(resp)), 0);
         }
 
+        // Freely change Deep Focus default duration when Deep Focus is currently OFF
+        if (cmd == "SET_FOCUS_DURATION") {
+            auto cfg = getCfg_();
+            uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+            if (cfg.focusModeForceEnabled && cfg.focusActiveUntilEpoch > 0 && nowEp >= cfg.focusActiveUntilEpoch) {
+                cfg.focusModeForceEnabled = false;
+                cfg.focusActiveUntilEpoch = 0;
+            }
+            if (cfg.focusModeForceEnabled) {
+                return "{\"ok\":false,\"error\":\"لا يمكن تغيير مدة التركيز العميق أثناء تفعيله — يتطلب ذلك إذن شريك الأمان\"}";
+            }
+            int mins = static_cast<int>(req.Get("minutes").AsInt(60));
+            if (mins < 1) mins = 1;
+            if (mins > 1440) mins = 1440;
+            cfg.focusDefaultMinutes = mins;
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
         if (cmd == "GET_EVENTS") {
             json::Object resp;
             resp["ok"] = true;
@@ -443,10 +502,39 @@ private:
         }
 
         if (cmd == "RECORD_EVENT") {
-            eventLog_.Record(req.Get("source").AsString("agent"),
-                             req.Get("reason").AsString("blocked"),
-                             req.Get("detail").AsString());
+            std::string src = req.Get("source").AsString("agent");
+            std::string rsn = req.Get("reason").AsString("blocked");
+            std::string dtl = req.Get("detail").AsString();
+            if (onEvent_) onEvent_(src, rsn, dtl);
+            else eventLog_.Record(src, rsn, dtl);
             return "{\"ok\":true}";
+        }
+
+        if (cmd == "GET_UPDATE_STATUS") {
+            json::Object resp;
+            resp["ok"] = true;
+            resp["update"] = updaterMgr_ ? json::Value(updaterMgr_->GetStatusJson()) : json::Value(json::Object{});
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "CHECK_UPDATE") {
+            if (!updaterMgr_) return "{\"ok\":false,\"error\":\"Updater unavailable\"}";
+            updaterMgr_->CheckForUpdate();
+            json::Object resp;
+            resp["ok"] = true;
+            resp["update"] = json::Value(updaterMgr_->GetStatusJson());
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "INSTALL_UPDATE") {
+            if (!updaterMgr_) return "{\"ok\":false,\"error\":\"Updater unavailable\"}";
+            std::string err;
+            bool started = updaterMgr_->StartInstallAsync(err);
+            json::Object resp;
+            resp["ok"] = started;
+            if (!started) resp["error"] = err;
+            resp["update"] = json::Value(updaterMgr_->GetStatusJson());
+            return json::Dump(json::Value(std::move(resp)), 0);
         }
 
         if (cmd == "UPDATE_BLOCKLIST") {
