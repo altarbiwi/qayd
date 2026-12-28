@@ -182,6 +182,81 @@ public partial class MainWindow : Window
                     return;
                 }
 
+                case "restart_browsers":
+                {
+                    string browser = root.TryGetProperty("browser", out var br) ? (br.GetString() ?? "all").ToLowerInvariant() : "all";
+                    bool openExt = root.TryGetProperty("openExtensions", out var oe) && oe.GetBoolean();
+                    string extPath = @"C:\Program Files\Qayd\extension";
+                    if (!Directory.Exists(extPath)) extPath = Path.Combine(AppContext.BaseDirectory, "extension");
+                    if (openExt) Dispatcher.Invoke(() => Clipboard.SetText(extPath));
+
+                    var restarted = await Task.Run(() =>
+                    {
+                        string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                        var defs = new (string key, string procName, string[] paths, string extUrl)[]
+                        {
+                            ("chrome",  "chrome",  [@"C:\Program Files\Google\Chrome\Application\chrome.exe", @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"], "chrome://extensions"),
+                            ("edge",    "msedge",  [@"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", @"C:\Program Files\Microsoft\Edge\Application\msedge.exe"], "edge://extensions"),
+                            ("brave",   "brave",   [@"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe", Path.Combine(localApp, @"BraveSoftware\Brave-Browser\Application\brave.exe")], "brave://extensions"),
+                            ("opera",   "opera",   [Path.Combine(localApp, @"Programs\Opera\opera.exe"), Path.Combine(localApp, @"Programs\Opera GX\opera.exe")], "opera://extensions"),
+                            ("vivaldi", "vivaldi", [Path.Combine(localApp, @"Vivaldi\Application\vivaldi.exe"), @"C:\Program Files\Vivaldi\Application\vivaldi.exe"], "vivaldi://extensions")
+                        };
+
+                        var toReopen = new List<(string exe, string args)>();
+                        int closedCount = 0;
+
+                        foreach (var d in defs)
+                        {
+                            if (browser != "all" && browser != d.key) continue;
+                            var procs = Process.GetProcessesByName(d.procName);
+                            if (procs.Length == 0)
+                            {
+                                if (openExt && browser == d.key)
+                                {
+                                    string? exe = d.paths.FirstOrDefault(File.Exists);
+                                    if (exe is not null) toReopen.Add((exe, d.extUrl));
+                                }
+                                continue;
+                            }
+
+                            closedCount += procs.Length;
+                            foreach (var p in procs)
+                            {
+                                try { if (p.MainWindowHandle != IntPtr.Zero) p.CloseMainWindow(); } catch { }
+                            }
+                            Thread.Sleep(1000);
+                            foreach (var p in Process.GetProcessesByName(d.procName))
+                            {
+                                try { p.Kill(); } catch { }
+                            }
+                            Thread.Sleep(400);
+
+                            string? launchExe = d.paths.FirstOrDefault(File.Exists);
+                            if (launchExe is not null)
+                            {
+                                toReopen.Add((launchExe, openExt ? d.extUrl : ""));
+                            }
+                        }
+
+                        foreach (var item in toReopen)
+                        {
+                            try
+                            {
+                                var psi = string.IsNullOrEmpty(item.args)
+                                    ? new ProcessStartInfo(item.exe) { UseShellExecute = true }
+                                    : new ProcessStartInfo(item.exe, item.args) { UseShellExecute = true };
+                                Process.Start(psi);
+                            }
+                            catch { }
+                        }
+
+                        return new { closedCount, reopened = toReopen.Count };
+                    });
+
+                    PostReply(reqId, new { ok = true, closedCount = restarted.closedCount, reopened = restarted.reopened });
+                    return;
+                }
+
                 case "open_chrome_extensions":
                 {
                     string extPath = @"C:\Program Files\Qayd\extension";

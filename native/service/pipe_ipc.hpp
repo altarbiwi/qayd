@@ -643,6 +643,8 @@ private:
 
             json::Object resp;
             resp["ok"] = true;
+            resp["action"] = ch.action;
+            resp["field"] = payload.Get("field").AsString();
             resp["label"] = ch.detail;
             resp["uninstallAuthorized"] = isUninstall;
             resp["config"] = MaskConfigForUi(cfg);

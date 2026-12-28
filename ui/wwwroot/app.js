@@ -25,7 +25,7 @@
     updateInfo: null,
     updatePollingTimer: null,
     status: {
-      appVersion: "2.4.0",
+      appVersion: "2.5.0",
       protectionEnabled: true,
       dnsProxyRunning: false,
       extensionAlive: false,
@@ -404,6 +404,10 @@
           } else if (resp.config) {
             applyServerConfig(resp.config);
             toast(`تم تنفيذ: ${label} ✓`, "ok");
+            if (actionType === "DISABLE_SETTING" &&
+                (payload?.field === "enforceExtensionLock" || payload?.field === "disableIncognito")) {
+              setTimeout(() => promptBrowserRestart(payload.field === "enforceExtensionLock"), 200);
+            }
           }
           return true;
         }
@@ -452,6 +456,10 @@
           } else if (r.config) {
             applyServerConfig(r.config);
             toast(`تم تنفيذ الإجراء بنجاح: ${r.label || label} ✓`, "ok");
+            if (r.action === "DISABLE_SETTING" &&
+                (r.field === "enforceExtensionLock" || r.field === "disableIncognito")) {
+              setTimeout(() => promptBrowserRestart(r.field === "enforceExtensionLock"), 200);
+            }
           }
           await refreshPending();
           return true;
@@ -700,13 +708,37 @@
     });
   }
 
+  function promptBrowserRestart(openExtensions = false, reasonText = "") {
+    const msg = reasonText || (openExtensions
+      ? "تم تغيير إعداد قفل إضافة المتصفح. لتطبيقه فوراً داخل المتصفح (وإزالة حظر صفحة الإضافات)، يجب إعادة تشغيل المتصفح بالكامل بما في ذلك العمليات العالقة في الخلفية."
+      : "تم تغيير إعداد منع التصفح الخفي. لتطبيقه فوراً داخل المتصفح، يجب إعادة تشغيل المتصفح بالكامل بما في ذلك العمليات العالقة في الخلفية.");
+    openModal(
+      "إعادة تشغيل المتصفح لتطبيق التغيير",
+      `<p style="line-height:1.8;font-size:14.5px;">${escapeHtml(msg)}</p>
+       <p class="muted-small" style="margin-top:8px;">سيُغلق المتصفح تماماً ثم يُعاد فتحه تلقائياً بعد لحظة${openExtensions ? " مع فتح صفحة الإضافات ونسخ المسار." : "."}</p>`,
+      async () => {
+        toast("جاري إعادة تشغيل المتصفحات...", "ok");
+        const r = await nativeSend("restart_browsers", { browser: "all", openExtensions });
+        if (r && r.ok) {
+          toast("تمت إعادة تشغيل المتصفح وتطبيق السياسات فوراً ✓", "ok");
+        }
+        return true;
+      },
+      "إعادة تشغيل المتصفح الآن"
+    );
+  }
+
   // --- Wire Protection Toggles (ZERO Optimistic Off State!) ---
   function bindProtectionToggle(id, field, label, extraNote = "") {
     const el = document.getElementById(id);
     el.addEventListener("change", () => {
       const wantOn = el.checked;
       if (wantOn) {
-        tighten("SET_BOOL_TRUE", { field }, `تم تفعيل ${label} ✓${extraNote ? " — " + extraNote : ""}`);
+        tighten("SET_BOOL_TRUE", { field }, `تم تفعيل ${label} ✓${extraNote ? " — " + extraNote : ""}`).then((ok) => {
+          if (ok && (field === "enforceExtensionLock" || field === "disableIncognito")) {
+            promptBrowserRestart(false, `تم تفعيل «${label}» بنجاح. لإجبار المتصفح على قراءة السياسة الجديدة فوراً، يُنصح بإعادة تشغيله بالكامل الآن.`);
+          }
+        });
       } else {
         // Immediately revert switch visually so it reflects real active protection!
         el.checked = true;
@@ -832,6 +864,13 @@
   }
   document.querySelectorAll("[data-ext-browser]").forEach((btn) => {
     btn.addEventListener("click", () => linkBrowserExtension(btn.dataset.extBrowser));
+  });
+  document.getElementById("restartBrowsersBtn").addEventListener("click", async () => {
+    toast("جاري إغلاق المتصفحات العالقة في الخلفية وإعادة فتحها...", "ok");
+    const r = await nativeSend("restart_browsers", { browser: "all", openExtensions: !state.cfg.enforceExtensionLock });
+    if (r && r.ok) {
+      toast("تمت إعادة تشغيل المتصفحات وتحديث السياسات ✓", "ok");
+    }
   });
 
   // --- Accountability Partner Wiring ---
