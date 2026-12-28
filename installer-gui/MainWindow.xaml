@@ -102,7 +102,7 @@
 
                     <TextBlock x:Name="TitleText" Text="قَيد — Qayd" FontSize="27" FontWeight="Bold"
                                Foreground="#0F172A" TextAlignment="Center" Margin="0,0,0,2"/>
-                    <TextBlock x:Name="SubtitleText" Text="الإصدار 2.3 · نظام الحماية والتركيز لويندوز"
+                    <TextBlock x:Name="SubtitleText" Text="الإصدار 2.4 · نظام الحماية والتركيز لويندوز"
                                FontSize="13.5" Foreground="#475569" TextAlignment="Center"/>
                 </StackPanel>
 

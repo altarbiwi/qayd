@@ -75,6 +75,24 @@ std::string GetProcessNameByPid(DWORD pid, std::wstring* outFullPath = nullptr) 
     return exeName;
 }
 
+bool CallPipeLine(const std::string& reqLine, std::string& outResp) {
+    outResp.clear();
+    if (!WaitNamedPipeW(L"\\\\.\\pipe\\QaydCore", 500)) return false;
+    HANDLE h = CreateFileW(L"\\\\.\\pipe\\QaydCore", GENERIC_READ | GENERIC_WRITE,
+                           0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    WriteFile(h, reqLine.data(), static_cast<DWORD>(reqLine.size()), &written, nullptr);
+    char buf[4096];
+    DWORD bytesRead = 0;
+    while (ReadFile(h, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+        outResp.append(buf, bytesRead);
+        if (outResp.find('\n') != std::string::npos) break;
+    }
+    CloseHandle(h);
+    return !outResp.empty();
+}
+
 void RecordAgentEvent(const std::string& reason, const std::string& detail) {
     qayd::json::Object req;
     req["cmd"] = "RECORD_EVENT";
@@ -82,11 +100,8 @@ void RecordAgentEvent(const std::string& reason, const std::string& detail) {
     req["reason"] = reason;
     req["detail"] = detail;
     std::string line = qayd::json::Dump(qayd::json::Value(std::move(req)), 0) + "\n";
-    char respBuf[512]{};
-    DWORD bytesRead = 0;
-    CallNamedPipeW(L"\\\\.\\pipe\\QaydCore",
-                   line.data(), static_cast<DWORD>(line.size()),
-                   respBuf, sizeof(respBuf) - 1, &bytesRead, 500);
+    std::string resp;
+    CallPipeLine(line, resp);
 }
 
 void ShowBlockOverlay(const std::string& reason, const std::string& detail, const qayd::model::ShieldConfig& cfg) {
@@ -207,15 +222,10 @@ bool IsFocusScheduleActive(const qayd::model::ShieldConfig& cfg, std::set<std::s
 }
 
 bool QueryExtensionAliveViaPipe() {
-    const char req[] = "{\"cmd\":\"GET_STATUS\"}\n";
-    char respBuf[4096]{};
-    DWORD bytesRead = 0;
-    if (!CallNamedPipeW(L"\\\\.\\pipe\\QaydCore",
-                        const_cast<char*>(req), static_cast<DWORD>(sizeof(req) - 1),
-                        respBuf, sizeof(respBuf) - 1, &bytesRead, 1000)) {
+    std::string respStr;
+    if (!CallPipeLine("{\"cmd\":\"GET_STATUS\"}\n", respStr)) {
         return true; // Do not false-kill if service is temporarily restarting
     }
-    std::string respStr(respBuf, bytesRead);
     qayd::json::Value doc;
     if (!qayd::json::Parse(respStr, doc) || !doc.IsObject()) return true;
     return doc.Get("extensionAlive").AsBool(false);
