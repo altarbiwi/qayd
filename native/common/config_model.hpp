@@ -133,6 +133,135 @@ inline bool HostMatchesPattern(const std::string& host, const std::string& patte
     return false;
 }
 
+inline std::string TrimUtf8(std::string s) {
+    auto isSpace = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!s.empty() && isSpace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && isSpace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    return s;
+}
+
+inline void AppendUtf8Codepoint(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+inline bool IsIgnorableMatchCodepoint(uint32_t cp) {
+    // Tatweel (kashida)
+    if (cp == 0x0640) return true;
+    // Arabic diacritics / tashkeel / Quranic annotation marks
+    if ((cp >= 0x0610 && cp <= 0x061A) ||
+        (cp >= 0x064B && cp <= 0x065F) ||
+        cp == 0x0670 ||
+        (cp >= 0x06D6 && cp <= 0x06DC) ||
+        (cp >= 0x06DF && cp <= 0x06E4) ||
+        cp == 0x06E7 || cp == 0x06E8 ||
+        (cp >= 0x06EA && cp <= 0x06ED)) {
+        return true;
+    }
+    // Zero-width, bidi marks, BOM
+    if ((cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0x202A && cp <= 0x202E) ||
+        (cp >= 0x2060 && cp <= 0x206F) ||
+        cp == 0xFEFF) {
+        return true;
+    }
+    return false;
+}
+
+inline std::string NormalizeForMatchUtf8(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    size_t i = 0;
+    const size_t n = input.size();
+    while (i < n) {
+        unsigned char b0 = static_cast<unsigned char>(input[i]);
+        if (b0 < 0x80) {
+            out.push_back(static_cast<char>(std::tolower(b0)));
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0;
+        size_t len = 1;
+        if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
+            unsigned char b1 = static_cast<unsigned char>(input[i + 1]);
+            if ((b1 & 0xC0) == 0x80) {
+                cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+                len = 2;
+            }
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
+            unsigned char b1 = static_cast<unsigned char>(input[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(input[i + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                len = 3;
+            }
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
+            unsigned char b1 = static_cast<unsigned char>(input[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(input[i + 2]);
+            unsigned char b3 = static_cast<unsigned char>(input[i + 3]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+                cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+                len = 4;
+            }
+        }
+        if (len == 1) {
+            // Invalid UTF-8 byte: copy through safely
+            out.push_back(input[i]);
+            ++i;
+            continue;
+        }
+        i += len;
+        if (IsIgnorableMatchCodepoint(cp)) continue;
+        // Normalize Arabic letter variants
+        if (cp == 0x0622 || cp == 0x0623 || cp == 0x0625 || cp == 0x0671) cp = 0x0627; // آ أ إ ٱ -> ا
+        else if (cp == 0x0649) cp = 0x064A; // ى -> ي
+        else if (cp == 0x0629) cp = 0x0647; // ة -> ه
+        AppendUtf8Codepoint(out, cp);
+    }
+    return TrimUtf8(std::move(out));
+}
+
+inline int HexDigitValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+inline std::string PercentDecodeUrl(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            int hi = HexDigitValue(input[i + 1]);
+            int lo = HexDigitValue(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        } else if (input[i] == '+') {
+            out.push_back(' ');
+            continue;
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
 inline bool ContainsWholeWordAsciiOrSubstr(const std::string& haystackLower, const std::string& needleLower) {
     if (needleLower.empty() || haystackLower.empty()) return false;
     bool shortAscii = needleLower.size() <= 4 &&
@@ -149,6 +278,27 @@ inline bool ContainsWholeWordAsciiOrSubstr(const std::string& haystackLower, con
                        !std::isalnum(static_cast<unsigned char>(haystackLower[endPos]));
         if (leftOk && rightOk) return true;
         pos += 1;
+    }
+    return false;
+}
+
+inline bool IsKeywordScanningExempted(const std::string& processName,
+                                      const std::string& currentDomain,
+                                      const ShieldConfig& cfg) {
+    std::string procLower = ToLowerAscii(processName);
+    for (const auto& ex : cfg.appExceptions) {
+        if (ToLowerAscii(ex.processName) == procLower &&
+            ex.mode == ExceptionMode::ExemptAllKeywords) {
+            return true;
+        }
+    }
+    if (!currentDomain.empty()) {
+        for (const auto& ex : cfg.domainExceptions) {
+            if (HostMatchesPattern(currentDomain, ex.domain) &&
+                ex.mode == ExceptionMode::ExemptAllKeywords) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -173,7 +323,8 @@ inline std::string FindKeywordViolation(const std::string& utf8Text,
                 return "";
             }
             for (const auto& kw : ex.keywords) {
-                exempted.insert(ToLowerAscii(kw));
+                std::string nk = NormalizeForMatchUtf8(kw);
+                if (!nk.empty()) exempted.insert(std::move(nk));
             }
         }
     }
@@ -186,18 +337,20 @@ inline std::string FindKeywordViolation(const std::string& utf8Text,
                     return "";
                 }
                 for (const auto& kw : ex.keywords) {
-                    exempted.insert(ToLowerAscii(kw));
+                    std::string nk = NormalizeForMatchUtf8(kw);
+                    if (!nk.empty()) exempted.insert(std::move(nk));
                 }
             }
         }
     }
 
-    // 3. Scan text against remaining effective global keywords
-    std::string textLower = ToLowerAscii(utf8Text);
+    // 3. Scan normalized text against remaining effective global keywords
+    std::string textNorm = NormalizeForMatchUtf8(utf8Text);
+    if (textNorm.empty()) return "";
     for (const auto& kw : cfg.globalKeywords) {
-        std::string kwLower = ToLowerAscii(kw);
-        if (kwLower.empty() || exempted.count(kwLower) > 0) continue;
-        if (ContainsWholeWordAsciiOrSubstr(textLower, kwLower)) {
+        std::string kwNorm = NormalizeForMatchUtf8(kw);
+        if (kwNorm.empty() || exempted.count(kwNorm) > 0) continue;
+        if (ContainsWholeWordAsciiOrSubstr(textNorm, kwNorm)) {
             return kw;
         }
     }

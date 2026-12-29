@@ -309,6 +309,30 @@ bool PrepareAuthorizedUninstall() {
     return true;
 }
 
+bool IsExeRunning(const wchar_t* exeName);
+
+std::vector<std::string> GetAliveRunningBrowsers(uint64_t& outBestAgeMs) {
+    outBestAgeMs = UINT64_MAX;
+    std::vector<std::string> alive;
+    auto ages = g_httpServer.GetBrowserHeartbeatAgesMs();
+    for (const auto& [key, age] : ages) {
+        if (age > 18000ULL) continue;
+        bool running = false;
+        if (key == "chrome") running = IsExeRunning(L"chrome.exe");
+        else if (key == "edge") running = IsExeRunning(L"msedge.exe");
+        else if (key == "brave") running = IsExeRunning(L"brave.exe");
+        else if (key == "opera") running = IsExeRunning(L"opera.exe") || IsExeRunning(L"opera_gx.exe");
+        else if (key == "vivaldi") running = IsExeRunning(L"vivaldi.exe");
+        else if (key == "firefox") running = IsExeRunning(L"firefox.exe");
+        else running = true; // "other" / legacy extension without browser header
+        if (running) {
+            alive.push_back(key);
+            if (age < outBestAgeMs) outBestAgeMs = age;
+        }
+    }
+    return alive;
+}
+
 qayd::json::Object BuildStatus() {
     auto cfg = GetConfigCopy();
     qayd::json::Object st;
@@ -333,12 +357,20 @@ qayd::json::Object BuildStatus() {
     st["blockedDomainCount"] = static_cast<int64_t>(cfg.blockedDomains.size());
     st["adultDomainCount"] = static_cast<int64_t>(g_dnsProxy.GetBlockedDomainCount());
     st["recentEventCount"] = static_cast<int64_t>(g_eventLog.Count());
-    uint64_t hbAge = g_httpServer.GetLastHeartbeatAgeMs();
-    st["extensionAlive"] = (hbAge <= 18000ULL);
+    uint64_t hbAge = UINT64_MAX;
+    auto aliveBrowsers = GetAliveRunningBrowsers(hbAge);
+    qayd::json::Array aliveArr;
+    for (const auto& b : aliveBrowsers) aliveArr.emplace_back(b);
+    st["aliveBrowsers"] = qayd::json::Value(std::move(aliveArr));
+    st["extensionAlive"] = !aliveBrowsers.empty();
     st["extensionHeartbeatAgeMs"] = (hbAge == UINT64_MAX) ? static_cast<int64_t>(-1) : static_cast<int64_t>(hbAge);
     uint64_t graceUntil = g_pipeServerPtr ? g_pipeServerPtr->GetExtReinstallUntilEpoch() : 0;
     st["extReinstallGraceActive"] = (graceUntil > 0 && nowEp < graceUntil);
     st["extReinstallGraceUntilEpoch"] = static_cast<int64_t>(graceUntil);
+    st["extReinstallTargetBrowser"] = g_pipeServerPtr ? g_pipeServerPtr->GetExtReinstallTargetBrowser() : "";
+    uint64_t switchRemSec = 0;
+    st["unlockedTargetMode"] = g_pipeServerPtr ? g_pipeServerPtr->GetUnlockedTargetMode(switchRemSec) : "";
+    st["unlockedTargetModeRemainingSec"] = static_cast<int64_t>(switchRemSec);
     return st;
 }
 
@@ -400,7 +432,8 @@ std::string ReadWindowsBuildSummary() {
 // NEVER includes emails, passwords, hashes, tokens, deviceId, keywords, domains, events, PC name, or username!
 qayd::json::Object BuildSafeDiagnostics() {
     auto cfg = GetConfigCopy();
-    uint64_t hbAge = g_httpServer.GetLastHeartbeatAgeMs();
+    uint64_t hbAge = UINT64_MAX;
+    auto aliveBrowsers = GetAliveRunningBrowsers(hbAge);
     fs::path tokJson = fs::path(kInstallDir) / L"extension" / L"ext_token.json";
 
     bool partnerConfigured = false;
@@ -418,7 +451,10 @@ qayd::json::Object BuildSafeDiagnostics() {
     d["dnsProxyRunning"] = g_dnsProxy.IsRunning();
     d["localApiRunning"] = g_httpServer.IsRunning();
     d["extTokenPresent"] = fs::exists(tokJson);
-    d["extAlive"] = (hbAge <= 18000ULL);
+    qayd::json::Array aliveArr;
+    for (const auto& b : aliveBrowsers) aliveArr.emplace_back(b);
+    d["aliveBrowsers"] = qayd::json::Value(std::move(aliveArr));
+    d["extAlive"] = !aliveBrowsers.empty();
     d["extHeartbeatAgeSec"] = (hbAge == UINT64_MAX) ? static_cast<int64_t>(-1) : static_cast<int64_t>(hbAge / 1000ULL);
     d["adultDomainCount"] = static_cast<int64_t>(g_dnsProxy.GetBlockedDomainCount());
     d["protectionEnabled"] = cfg.protectionEnabled;
@@ -474,6 +510,9 @@ void RunCoreLoop(bool isService) {
     });
     g_httpServer.SetEventCallback([](const std::string& source, const std::string& reason, const std::string& detail) {
         HandleEventAndPartnerAlert(source, reason, detail);
+    });
+    g_httpServer.SetHeartbeatCallback([](const std::string& browserKey) {
+        if (g_pipeServerPtr) g_pipeServerPtr->OnExtensionHeartbeat(browserKey);
     });
 
     g_httpServer.SetHeartbeatToken(g_extAuthToken);

@@ -92,7 +92,15 @@ private:
     std::string lastVerifiedPartnerEmail_;
     std::string lastVerifiedSmtpUser_;
     std::mutex blockedNewMu_;
+    std::mutex extGraceMu_;
     std::atomic<uint64_t> extReinstallUntilEpoch_{ 0 };
+    uint64_t extReinstallWindowStartEpoch_ = 0;
+    uint64_t extReinstallCooldownUntilEpoch_ = 0;
+    int extReinstallAttempts_ = 0;
+    std::string extReinstallTargetBrowser_;
+    std::mutex modeSwitchMu_;
+    uint64_t modeSwitchUnlockUntilEpoch_ = 0;
+    std::string unlockedTargetMode_;
 
     static constexpr wchar_t kBlockedNewAppsPath[] = L"C:\\ProgramData\\Qayd\\blocked_new_apps.json";
 
@@ -120,6 +128,57 @@ public:
     }
     uint64_t GetExtReinstallUntilEpoch() const {
         return extReinstallUntilEpoch_.load();
+    }
+    std::string GetUnlockedTargetMode(uint64_t& outRemainingSec) {
+        outRemainingSec = 0;
+        std::lock_guard lk(modeSwitchMu_);
+        if (unlockedTargetMode_.empty() || modeSwitchUnlockUntilEpoch_ == 0) return "";
+        uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+        if (nowEp >= modeSwitchUnlockUntilEpoch_) {
+            unlockedTargetMode_.clear();
+            modeSwitchUnlockUntilEpoch_ = 0;
+            return "";
+        }
+        outRemainingSec = modeSwitchUnlockUntilEpoch_ - nowEp;
+        return unlockedTargetMode_;
+    }
+
+    bool IsModeSwitchUnlockedFor(const std::string& mode) {
+        uint64_t rem = 0;
+        std::string unlocked = GetUnlockedTargetMode(rem);
+        return !unlocked.empty() && unlocked == mode && rem > 0;
+    }
+
+    void ClearModeSwitchUnlock() {
+        std::lock_guard lk(modeSwitchMu_);
+        unlockedTargetMode_.clear();
+        modeSwitchUnlockUntilEpoch_ = 0;
+    }
+
+    static bool IsValidSelectableAccountabilityMode(const std::string& m) {
+        return m == "email" || m == "partner_pin" || m == "time_delay";
+    }
+
+    std::string GetExtReinstallTargetBrowser() {
+        std::lock_guard lk(extGraceMu_);
+        return extReinstallTargetBrowser_;
+    }
+    // Called whenever a valid authenticated heartbeat arrives from a browser extension.
+    // Clears an active reinstall grace window once the target browser actually reconnects.
+    void OnExtensionHeartbeat(const std::string& browserKey) {
+        std::lock_guard lk(extGraceMu_);
+        uint64_t until = extReinstallUntilEpoch_.load();
+        if (until == 0) return;
+        bool matchesTarget = extReinstallTargetBrowser_.empty() ||
+                             extReinstallTargetBrowser_ == "auto" ||
+                             extReinstallTargetBrowser_ == browserKey;
+        if (matchesTarget) {
+            extReinstallUntilEpoch_.store(0);
+            extReinstallAttempts_ = 0;
+            extReinstallWindowStartEpoch_ = 0;
+            extReinstallCooldownUntilEpoch_ = 0;
+            extReinstallTargetBrowser_.clear();
+        }
     }
 
 private:
@@ -253,7 +312,7 @@ private:
                                      const json::Value& payload,
                                      std::string& outErr) {
         if (op == "ADD_KEYWORD") {
-            std::string v = payload.Get("value").AsString();
+            std::string v = model::TrimUtf8(payload.Get("value").AsString());
             if (v.empty()) { outErr = "Empty keyword"; return false; }
             if (std::find(cfg.globalKeywords.begin(), cfg.globalKeywords.end(), v) == cfg.globalKeywords.end()) {
                 cfg.globalKeywords.push_back(v);
@@ -467,8 +526,8 @@ private:
                 if (!same) cfg.accountability.emailVerified = false;
                 if (!cfg.accountability.partnerEmail.empty()) {
                     std::lock_guard lk(verifiedMu_);
-                    if (lastVerifiedPartnerEmail_ == cfg.accountability.partnerEmail &&
-                        lastVerifiedSmtpUser_ == cfg.accountability.smtpUsername) {
+                    if (NormalizeEmail(lastVerifiedPartnerEmail_) == NormalizeEmail(cfg.accountability.partnerEmail) &&
+                        NormalizeEmail(lastVerifiedSmtpUser_) == NormalizeEmail(cfg.accountability.smtpUsername)) {
                         cfg.accountability.emailVerified = true;
                     }
                 }
@@ -675,6 +734,7 @@ private:
             cfg.accountability.partnerPinHashHex.clear();
             cfg.accountability.partnerPinSaltHex.clear();
             cfg.accountability.mode = "email";
+            ClearModeSwitchUnlock();
             updateCfg_(cfg, true);
             json::Object resp;
             resp["ok"] = true;
@@ -789,13 +849,69 @@ private:
             return "{\"ok\":true}";
         }
 
-        // Grants a 2-minute safe window to re-add the Qayd extension without the browser slamming shut.
+        // Grants a 2-minute safe window to re-add the Qayd extension (restricted to extensions & home page only,
+        // with rate-limiting: max 2 consecutive attempts per 10 minutes before a 5-minute cooldown).
         if (cmd == "ALLOW_EXT_REINSTALL") {
-            uint64_t until = accountability::AccountabilityManager::NowEpochSec() + 120ULL;
-            extReinstallUntilEpoch_.store(until);
+            uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+            std::string browser = model::ToLowerAscii(model::TrimUtf8(req.Get("browser").AsString("auto")));
+            if (browser != "chrome" && browser != "edge" && browser != "brave" &&
+                browser != "opera" && browser != "vivaldi" && browser != "firefox") {
+                browser = "auto";
+            }
+
+            bool notifyAbuse = false;
+            std::string abuseDetail;
             json::Object resp;
-            resp["ok"] = true;
-            resp["graceUntilEpoch"] = static_cast<int64_t>(until);
+            {
+                std::lock_guard lk(extGraceMu_);
+                uint64_t curUntil = extReinstallUntilEpoch_.load();
+                if (curUntil > 0 && nowEp < curUntil &&
+                    (extReinstallTargetBrowser_ == browser || browser == "auto")) {
+                    // Already inside an active grace window — don't consume another attempt on accidental re-click
+                    resp["ok"] = true;
+                    resp["graceUntilEpoch"] = static_cast<int64_t>(curUntil);
+                    resp["remainingSeconds"] = static_cast<int64_t>(curUntil - nowEp);
+                    resp["remainingAttempts"] = std::max(0, 2 - extReinstallAttempts_);
+                    resp["targetBrowser"] = extReinstallTargetBrowser_;
+                    return json::Dump(json::Value(std::move(resp)), 0);
+                }
+
+                if (extReinstallCooldownUntilEpoch_ > 0 && nowEp < extReinstallCooldownUntilEpoch_) {
+                    uint64_t rem = extReinstallCooldownUntilEpoch_ - nowEp;
+                    resp["ok"] = false;
+                    resp["cooldownSeconds"] = static_cast<int64_t>(rem);
+                    resp["error"] = "تم استخدام مهلة إعادة التركيب مرتين دون إعادة الإضافة — انتظر " +
+                                    std::to_string((rem + 59) / 60) + " دقيقة ثم حاول مجدداً.";
+                    return json::Dump(json::Value(std::move(resp)), 0);
+                }
+
+                if (extReinstallWindowStartEpoch_ == 0 || (nowEp - extReinstallWindowStartEpoch_) > 600ULL) {
+                    extReinstallWindowStartEpoch_ = nowEp;
+                    extReinstallAttempts_ = 0;
+                }
+
+                if (extReinstallAttempts_ >= 2) {
+                    extReinstallCooldownUntilEpoch_ = nowEp + 300ULL;
+                    notifyAbuse = true;
+                    abuseDetail = browser;
+                    resp["ok"] = false;
+                    resp["cooldownSeconds"] = static_cast<int64_t>(300);
+                    resp["error"] = "تم استخدام مهلة إعادة التركيب مرتين متتاليتين دون إعادة تفعيل الإضافة — فُرض انتظار 5 دقائق.";
+                } else {
+                    ++extReinstallAttempts_;
+                    uint64_t until = nowEp + 120ULL;
+                    extReinstallUntilEpoch_.store(until);
+                    extReinstallTargetBrowser_ = browser;
+                    resp["ok"] = true;
+                    resp["graceUntilEpoch"] = static_cast<int64_t>(until);
+                    resp["remainingSeconds"] = static_cast<int64_t>(120);
+                    resp["remainingAttempts"] = std::max(0, 2 - extReinstallAttempts_);
+                    resp["targetBrowser"] = browser;
+                }
+            }
+            if (notifyAbuse && onEvent_) {
+                onEvent_("tamper", "تكرار طلب مهلة إعادة تركيب الإضافة بدون تفعيلها", abuseDetail);
+            }
             return json::Dump(json::Value(std::move(resp)), 0);
         }
 
@@ -807,6 +923,11 @@ private:
         if (cmd == "CANCEL_ACTION") {
             std::string reqId = req.Get("requestId").AsString();
             acc_.CancelChallenge(reqId);
+            return "{\"ok\":true}";
+        }
+
+        if (cmd == "CANCEL_MODE_SWITCH") {
+            ClearModeSwitchUnlock();
             return "{\"ok\":true}";
         }
 
@@ -836,18 +957,36 @@ private:
             std::string label = req.Get("label").AsString(actionType);
             const auto& payload = req.Get("payload");
 
+            if (actionType == "SWITCH_ACCOUNTABILITY_MODE") {
+                std::string targetMode = payload.Get("targetMode").AsString();
+                if (!IsValidSelectableAccountabilityMode(targetMode)) {
+                    return "{\"ok\":false,\"error\":\"طريقة أمان غير صالحة.\"}";
+                }
+                if (targetMode == cfg.accountability.mode) {
+                    return "{\"ok\":false,\"error\":\"هذه الطريقة مفعّلة بالفعل.\"}";
+                }
+                if (!IsStrictAccountabilityConfigured(cfg)) {
+                    return "{\"ok\":true,\"appliedImmediately\":true,\"unlockedTargetMode\":\"" + targetMode + "\"}";
+                }
+            }
+
             // Allow updating sender email (smtpUsername) and/or App Password when the partner
             // email itself is IDENTICAL and TEST_EMAIL just succeeded to that exact partner!
             // Eliminates Family Link / revoked App Password deadlocks WITHOUT weakening partner control.
             bool isVerifiedSamePartnerSenderRotation = false;
+            bool isAuthorizedModeSwitch = false;
             std::string oldSenderEmail;
             if (actionType == "CHANGE_ACCOUNTABILITY") {
                 std::string newMode = payload.Get("mode").AsString();
+                if (IsValidSelectableAccountabilityMode(newMode) && IsModeSwitchUnlockedFor(newMode)) {
+                    isAuthorizedModeSwitch = true;
+                }
                 std::string pEmail = NormalizeEmail(payload.Get("partnerEmail").AsString());
                 std::string curPartner = NormalizeEmail(cfg.accountability.partnerEmail);
                 std::string sUser = NormalizeEmail(payload.Get("smtpUsername").AsString());
                 std::string newPass = payload.Get("smtpPasswordPlain").AsString();
-                if ((newMode == "email" || newMode == "email_and_delay") &&
+                if (!isAuthorizedModeSwitch &&
+                    (newMode == "email" || newMode == "email_and_delay") &&
                     newMode == cfg.accountability.mode &&
                     !curPartner.empty() && pEmail == curPartner &&
                     !sUser.empty() && !newPass.empty()) {
@@ -860,7 +999,23 @@ private:
                 }
             }
 
-            if (!IsStrictAccountabilityConfigured(cfg) || isVerifiedSamePartnerSenderRotation) {
+            if (!IsStrictAccountabilityConfigured(cfg) || isVerifiedSamePartnerSenderRotation || isAuthorizedModeSwitch) {
+                if (isAuthorizedModeSwitch) {
+                    std::string newMode = payload.Get("mode").AsString();
+                    if (newMode == "partner_pin" && payload.Get("partnerPinPlain").AsString().size() < 4) {
+                        return "{\"ok\":false,\"error\":\"اختر رمز شريك من 4 خانات على الأقل.\"}";
+                    }
+                    if (newMode == "email") {
+                        std::string pEmail = NormalizeEmail(payload.Get("partnerEmail").AsString());
+                        std::string sUser = NormalizeEmail(payload.Get("smtpUsername").AsString());
+                        std::lock_guard lk(verifiedMu_);
+                        if (pEmail.empty() || sUser.empty() ||
+                            NormalizeEmail(lastVerifiedPartnerEmail_) != pEmail ||
+                            NormalizeEmail(lastVerifiedSmtpUser_) != sUser) {
+                            return "{\"ok\":false,\"error\":\"اضغط «إرسال رسالة تجربة» أولاً وتأكد من نجاحها قبل حفظ وتفعيل طريقة البريد.\"}";
+                        }
+                    }
+                }
                 bool isUninstall = false;
                 std::string err;
                 if (!ApplyScopedLoosenMutation(cfg, actionType, payload, isUninstall, err)) {
@@ -870,6 +1025,9 @@ private:
                     return json::Dump(json::Value(std::move(resp)), 0);
                 }
                 if (!isUninstall) {
+                    if (isAuthorizedModeSwitch) {
+                        ClearModeSwitchUnlock();
+                    }
                     // Auto-issue a one-time offline recovery code to partner when email becomes verified and none exists yet!
                     std::string issuedRecovery;
                     if (actionType == "CHANGE_ACCOUNTABILITY" &&
@@ -944,6 +1102,30 @@ private:
 
             json::Value payload;
             if (!ch.targetJson.empty()) json::Parse(ch.targetJson, payload);
+
+            // Switching accountability mode unlocks ONLY the chosen target mode's settings panel for 10 minutes
+            // without altering the currently active accountability lock until the new mode is saved & verified!
+            if (ch.action == "SWITCH_ACCOUNTABILITY_MODE") {
+                std::string targetMode = payload.Get("targetMode").AsString();
+                if (!IsValidSelectableAccountabilityMode(targetMode)) {
+                    return "{\"ok\":false,\"error\":\"طريقة أمان غير صالحة.\"}";
+                }
+                uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+                {
+                    std::lock_guard lk(modeSwitchMu_);
+                    unlockedTargetMode_ = targetMode;
+                    modeSwitchUnlockUntilEpoch_ = nowEp + 600ULL;
+                }
+                json::Object resp;
+                resp["ok"] = true;
+                resp["action"] = ch.action;
+                resp["unlockedTargetMode"] = targetMode;
+                resp["unlockedTargetModeRemainingSec"] = static_cast<int64_t>(600);
+                resp["label"] = ch.detail;
+                resp["config"] = MaskConfigForUi(cfg);
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+
             bool isUninstall = false;
             if (!ApplyScopedLoosenMutation(cfg, ch.action, payload, isUninstall, err)) {
                 json::Object resp;
@@ -951,7 +1133,10 @@ private:
                 resp["error"] = err;
                 return json::Dump(json::Value(std::move(resp)), 0);
             }
-            if (!isUninstall) updateCfg_(cfg, true);
+            if (!isUninstall) {
+                if (ch.action == "CHANGE_ACCOUNTABILITY") ClearModeSwitchUnlock();
+                updateCfg_(cfg, true);
+            }
 
             json::Object resp;
             resp["ok"] = true;

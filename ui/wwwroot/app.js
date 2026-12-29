@@ -26,10 +26,13 @@
     updateInfo: null,
     updatePollingTimer: null,
     status: {
-      appVersion: "2.8.0",
+      appVersion: "2.9.0",
       protectionEnabled: true,
       dnsProxyRunning: false,
       extensionAlive: false,
+      aliveBrowsers: [],
+      unlockedTargetMode: "",
+      unlockedTargetModeRemainingSec: 0,
       streakDays: 0,
       blockedCount: 0,
       adultDomainCount: 0,
@@ -279,7 +282,15 @@
     const extAlive = !!st.extensionAlive;
     const extPill = document.getElementById("extStatusPill");
     if (extPill) {
-      extPill.textContent = extAlive ? "متصلة ✓" : "غير متصلة";
+      const brNames = { chrome: "Chrome", edge: "Edge", brave: "Brave", opera: "Opera", vivaldi: "Vivaldi", firefox: "Firefox" };
+      const aliveList = Array.isArray(st.aliveBrowsers)
+        ? st.aliveBrowsers.map((k) => brNames[k] || "").filter(Boolean)
+        : [];
+      if (extAlive) {
+        extPill.textContent = aliveList.length ? `متصلة ✓ (${aliveList.join("، ")})` : "متصلة ✓";
+      } else {
+        extPill.textContent = "غير متصلة";
+      }
       extPill.classList.toggle("connected", extAlive);
     }
 
@@ -495,7 +506,23 @@
         if (r && r.ok) {
           if (r.uninstallAuthorized) {
             toast("تمت الموافقة وتجهيز الإزالة — شغّل Uninstall-Qayd.bat كمسؤول.", "ok");
+          } else if (r.action === "SWITCH_ACCOUNTABILITY_MODE" && r.unlockedTargetMode) {
+            state.status.unlockedTargetMode = r.unlockedTargetMode;
+            state.status.unlockedTargetModeRemainingSec = r.unlockedTargetModeRemainingSec || 600;
+            state.selectedPartnerMode = r.unlockedTargetMode;
+            const pinEl = document.getElementById("inpPartnerPin");
+            if (pinEl) pinEl.value = "";
+            const passEl = document.getElementById("inpSmtpPass");
+            if (passEl) passEl.value = "";
+            if (r.config) applyServerConfig(r.config);
+            else render();
+            toast(`تم اجتياز الأمان الحالي ✓ — يمكنك الآن ضبط «${modeLabels[r.unlockedTargetMode] || r.unlockedTargetMode}» وحفظها.`, "ok");
           } else if (r.config) {
+            if (r.action === "CHANGE_ACCOUNTABILITY") {
+              state.status.unlockedTargetMode = "";
+              state.status.unlockedTargetModeRemainingSec = 0;
+              state.selectedPartnerMode = normalizePartnerMode(r.config.accountability?.mode);
+            }
             applyServerConfig(r.config);
             toast(`تم تنفيذ الإجراء بنجاح: ${r.label || label} ✓`, "ok");
             if (r.action === "DISABLE_SETTING" && r.field === "disableIncognito") {
@@ -712,14 +739,63 @@
       });
     }
 
-    // Partner Mode Cards (never overwrite text inputs here!)
-    const mode = state.selectedPartnerMode || "email";
+    // Partner Mode Cards & Strict Locked-Panel Enforcement
+    const locked = isLockActive();
+    const activeMode = normalizePartnerMode(state.cfg.accountability.mode);
+    const unlockedMode = (locked && state.status.unlockedTargetMode && (state.status.unlockedTargetModeRemainingSec || 0) > 0)
+      ? normalizePartnerMode(state.status.unlockedTargetMode)
+      : "";
+    const shownPanelMode = locked
+      ? (unlockedMode || activeMode)
+      : normalizePartnerMode(state.selectedPartnerMode || activeMode);
+
     document.querySelectorAll("#partnerModeCards .choice-card").forEach((c) => {
-      c.classList.toggle("selected", c.dataset.mode === mode);
+      const m = c.dataset.mode;
+      c.classList.toggle("selected", m === shownPanelMode);
+      c.classList.toggle("active-locked-choice", locked && m === activeMode);
+      c.classList.toggle("locked-choice", locked && m !== activeMode && m !== unlockedMode);
     });
-    document.getElementById("modePanelEmail").classList.toggle("hidden", mode !== "email");
-    document.getElementById("modePanelPin").classList.toggle("hidden", mode !== "partner_pin");
-    document.getElementById("modePanelDelay").classList.toggle("hidden", mode !== "time_delay");
+
+    const badgeMap = {
+      email: document.getElementById("badgeModeEmail"),
+      partner_pin: document.getElementById("badgeModePin"),
+      time_delay: document.getElementById("badgeModeDelay")
+    };
+    ["email", "partner_pin", "time_delay"].forEach((m) => {
+      const b = badgeMap[m];
+      if (!b) return;
+      b.classList.remove("hidden", "locked", "unlocked-target");
+      if (!locked) {
+        if (m === "email") b.textContent = "الافتراضي";
+        else b.classList.add("hidden");
+      } else if (m === activeMode) {
+        b.textContent = "مفعّل ومقفل ✓";
+      } else if (m === unlockedMode) {
+        b.textContent = "مفتوح للضبط";
+        b.classList.add("unlocked-target");
+      } else {
+        b.textContent = "مقفل 🔒";
+        b.classList.add("locked");
+      }
+    });
+
+    const switchBanner = document.getElementById("modeSwitchBanner");
+    if (switchBanner) {
+      if (unlockedMode) {
+        switchBanner.classList.remove("hidden");
+        const rem = Math.max(0, state.status.unlockedTargetModeRemainingSec || 0);
+        document.getElementById("modeSwitchBannerTitle").textContent =
+          `تم اجتياز الأمان الحالي ✓ — مفتوح الآن لضبط «${modeLabels[unlockedMode] || unlockedMode}»`;
+        document.getElementById("modeSwitchBannerSub").textContent =
+          `احفظ إعدادات الطريقة الجديدة خلال ${formatCountdown(rem)}، بعدها سيُقفل تلقائياً على الطريقة الجديدة.`;
+      } else {
+        switchBanner.classList.add("hidden");
+      }
+    }
+
+    document.getElementById("modePanelEmail").classList.toggle("hidden", shownPanelMode !== "email");
+    document.getElementById("modePanelPin").classList.toggle("hidden", shownPanelMode !== "partner_pin");
+    document.getElementById("modePanelDelay").classList.toggle("hidden", shownPanelMode !== "time_delay");
     document.querySelectorAll("#delayPills .delay-pill").forEach((p) => {
       p.classList.toggle("active", +p.dataset.mins === state.selectedDelayMins);
     });
@@ -878,14 +954,29 @@
     setFocusDuration(document.getElementById("inpFocusCustomMins").value);
   });
 
-  // New Apps Guard: snapshot currently installed apps as approved baseline before enabling!
+  // New Apps Guard: snapshot ALL existing executables (including helpers & app subfolders) before enabling!
   document.getElementById("swBlockNewApps").addEventListener("change", async (e) => {
     if (e.target.checked) {
-      toast("جاري اعتماد برامجك الحالية تلقائياً...", "ok");
-      const apps = await getInstalledApps();
-      const exeNames = apps.map((a) => a.exe);
-      await tighten("ADD_APPROVED_APPS", { apps: exeNames });
-      await tighten("SET_BOOL_TRUE", { field: "blockNewApps" }, "تم تفعيل حظر البرامج المثبّتة حديثاً ✓");
+      e.target.checked = false;
+      toast("جاري فحص واعتماد جميع برامجك الحالية وملحقاتها تلقائياً...", "ok");
+      let exeNames = [];
+      const snap = await nativeSend("snapshot_baseline_apps");
+      if (snap && snap.ok && Array.isArray(snap.apps) && snap.apps.length > 0) {
+        exeNames = snap.apps;
+      } else {
+        const apps = await getInstalledApps();
+        exeNames = apps.map((a) => a.exe);
+      }
+      // Send in chunks of 150 so the pipe payload stays small and fast even on huge PCs
+      const CHUNK = 150;
+      for (let i = 0; i < exeNames.length; i += CHUNK) {
+        const batch = exeNames.slice(i, i + CHUNK);
+        const okBatch = await tighten("ADD_APPROVED_APPS", { apps: batch });
+        if (!okBatch) return;
+      }
+      const okEnable = await tighten("SET_BOOL_TRUE", { field: "blockNewApps" },
+        `تم اعتماد ${exeNames.length.toLocaleString("en-US")} ملفاً حالياً وتفعيل حظر البرامج الجديدة ✓`);
+      if (okEnable) e.target.checked = true;
     } else {
       e.target.checked = true;
       requestLoosen("DISABLE_SETTING", "إلغاء تفعيل حظر البرامج المثبّتة حديثاً", { field: "blockNewApps" });
@@ -936,12 +1027,16 @@
   document.getElementById("retryConnectBtn").addEventListener("click", loadAll);
 
   async function linkBrowserExtension(browser = "auto") {
-    // Automatically grant a 2-minute safe window to re-add the Qayd extension without the browser slamming shut!
+    // Automatically grant a restricted 2-minute safe window (Extensions & Home page only!)
     if (state.online) {
-      await pipeCall({ cmd: "ALLOW_EXT_REINSTALL" });
+      const gr = await pipeCall({ cmd: "ALLOW_EXT_REINSTALL", browser });
+      if (gr && gr.ok === false) {
+        toast(gr.error || "لا يمكن فتح مهلة جديدة حالياً.", "warn");
+        return;
+      }
     }
     const r = await nativeSend("open_chrome_extensions", { browser });
-    if (r && r.ok) toast("تم منح مهلة دقيقتين لإعادة تركيب الإضافة ونسخ المسار — فعّل وضع المطور ثم «تحميل إضافة مفكوكة» ✓", "ok");
+    if (r && r.ok) toast("تم منح مهلة دقيقتين (لصفحة الإضافات والصفحة الرئيسية فقط) ونسخ المسار — فعّل وضع المطور ثم «تحميل إضافة مفكوكة» ✓", "ok");
     else toast("مسار الإضافة: C:\\Program Files\\Qayd\\extension", "warn");
   }
   document.querySelectorAll("[data-ext-browser]").forEach((btn) => {
@@ -955,12 +1050,74 @@
     }
   });
 
+  const modeLabels = {
+    email: "الموافقة بالبريد الإلكتروني",
+    partner_pin: "رمز شريك الأمان",
+    time_delay: "مؤقت التهدئة"
+  };
+
+  function normalizePartnerMode(m) {
+    if (m === "partner_pin" || m === "time_delay" || m === "email") return m;
+    if (m === "email_and_delay") return "email";
+    return "email";
+  }
+
+  function isTargetModeUnlocked(targetMode) {
+    return isLockActive() &&
+           state.status.unlockedTargetMode === targetMode &&
+           (state.status.unlockedTargetModeRemainingSec || 0) > 0;
+  }
+
+  async function saveAccountabilityViaUnlockedSwitch(targetMode, label, payload) {
+    const resp = await pipeCall({
+      cmd: "REQUEST_ACTION",
+      actionType: "CHANGE_ACCOUNTABILITY",
+      label,
+      payload
+    });
+    if (resp && resp.ok && resp.appliedImmediately && resp.config) {
+      state.status.unlockedTargetMode = "";
+      state.status.unlockedTargetModeRemainingSec = 0;
+      state.selectedPartnerMode = normalizePartnerMode(resp.config.accountability?.mode);
+      applyServerConfig(resp.config);
+      toast(`تم تفعيل «${modeLabels[targetMode] || targetMode}» وقفل باقي الطرق بنجاح ✓`, "ok");
+      await refreshPending();
+      return;
+    }
+    toast(resp?.error || "تعذّر حفظ طريقة الأمان الجديدة.", "err");
+  }
+
   // --- Accountability Partner Wiring ---
   document.querySelectorAll("#partnerModeCards .choice-card").forEach((card) => {
     card.addEventListener("click", () => {
-      state.selectedPartnerMode = card.dataset.mode;
-      render();
+      const target = card.dataset.mode;
+      if (!isLockActive()) {
+        state.selectedPartnerMode = target;
+        render();
+        return;
+      }
+      const activeMode = normalizePartnerMode(state.cfg.accountability.mode);
+      if (target === activeMode || isTargetModeUnlocked(target)) {
+        state.selectedPartnerMode = target;
+        render();
+        return;
+      }
+      // Keep the other method's settings HIDDEN until the user passes the CURRENT method!
+      requestLoosen(
+        "SWITCH_ACCOUNTABILITY_MODE",
+        `الانتقال من «${modeLabels[activeMode]}» إلى «${modeLabels[target]}» (يلزم اجتياز الأمان الحالي أولاً لفتح الإعدادات)`,
+        { targetMode: target }
+      );
     });
+  });
+
+  document.getElementById("cancelModeSwitchBtn").addEventListener("click", async () => {
+    await pipeCall({ cmd: "CANCEL_MODE_SWITCH" });
+    state.status.unlockedTargetMode = "";
+    state.status.unlockedTargetModeRemainingSec = 0;
+    state.selectedPartnerMode = normalizePartnerMode(state.cfg.accountability.mode);
+    render();
+    toast("تم إلغاء الانتقال والإبقاء على طريقة الأمان الحالية.", "ok");
   });
 
   document.querySelectorAll("#delayPills .delay-pill").forEach((pill) => {
@@ -1038,24 +1195,36 @@
   document.getElementById("saveEmailBtn").addEventListener("click", () => {
     const partnerEmail = document.getElementById("inpPartnerEmail").value.trim();
     if (!partnerEmail.includes("@")) return toast("أدخل بريد شريك الأمان بشكل صحيح.", "warn");
-    requestLoosen("CHANGE_ACCOUNTABILITY", `تحديث إعدادات البريد الإلكتروني للشريك (${partnerEmail})`, {
+    const payload = {
       mode: "email",
       partnerEmail,
       smtpUsername: document.getElementById("inpSmtpUser").value.trim(),
       smtpHost: document.getElementById("inpSmtpHost").value.trim() || "smtp.gmail.com",
       smtpPort: parseInt(document.getElementById("inpSmtpPort").value, 10) || 587,
       smtpPasswordPlain: cleanSecret(appPassInput.value)
-    });
+    };
+    const label = `تحديث إعدادات البريد الإلكتروني للشريك (${partnerEmail})`;
+    if (isTargetModeUnlocked("email")) {
+      saveAccountabilityViaUnlockedSwitch("email", label, payload);
+      return;
+    }
+    requestLoosen("CHANGE_ACCOUNTABILITY", label, payload);
   });
 
   document.getElementById("savePinBtn").addEventListener("click", () => {
     const pin = document.getElementById("inpPartnerPin").value.trim();
     if (pin.length < 4) return toast("اختر رمزاً من 4 خانات على الأقل.", "warn");
-    requestLoosen("CHANGE_ACCOUNTABILITY", "تغيير طريقة الأمان إلى «رمز شريك الأمان»", {
+    const payload = {
       mode: "partner_pin",
       partnerName: document.getElementById("inpPartnerName").value.trim(),
       partnerPinPlain: pin
-    });
+    };
+    const label = "تغيير طريقة الأمان إلى «رمز شريك الأمان»";
+    if (isTargetModeUnlocked("partner_pin")) {
+      saveAccountabilityViaUnlockedSwitch("partner_pin", label, payload);
+      return;
+    }
+    requestLoosen("CHANGE_ACCOUNTABILITY", label, payload);
   });
 
   document.getElementById("exportCardBtn").addEventListener("click", async () => {
@@ -1067,10 +1236,16 @@
   });
 
   document.getElementById("saveDelayBtn").addEventListener("click", () => {
-    requestLoosen("CHANGE_ACCOUNTABILITY", `تفعيل مؤقت تهدئة (${state.selectedDelayMins / 60} ساعة)`, {
+    const payload = {
       mode: "time_delay",
       timeDelayMinutes: state.selectedDelayMins
-    });
+    };
+    const label = `تفعيل مؤقت تهدئة (${state.selectedDelayMins / 60} ساعة)`;
+    if (isTargetModeUnlocked("time_delay")) {
+      saveAccountabilityViaUnlockedSwitch("time_delay", label, payload);
+      return;
+    }
+    requestLoosen("CHANGE_ACCOUNTABILITY", label, payload);
   });
 
   document.getElementById("reqUninstallBtn").addEventListener("click", () => {
@@ -1129,6 +1304,7 @@
   // --- Reusable Liquid Glass Modal ---
   const modalBackdrop = document.getElementById("modalBackdrop");
   let modalConfirmHandler = null;
+  let modalSubmitting = false;
 
   function openModal(title, bodyHtml, onConfirm, confirmLabel = "إضافة وحفظ") {
     document.getElementById("modalTitle").textContent = title;
@@ -1143,12 +1319,26 @@
     modalBackdrop.classList.add("hidden");
     modalConfirmHandler = null;
   }
-  document.getElementById("modalCloseBtn").addEventListener("click", closeModal);
-  document.getElementById("modalCancelBtn").addEventListener("click", closeModal);
-  document.getElementById("modalConfirmBtn").addEventListener("click", async () => {
-    if (modalConfirmHandler) {
+  async function submitModal() {
+    if (!modalConfirmHandler || modalSubmitting) return;
+    modalSubmitting = true;
+    const confirmBtn = document.getElementById("modalConfirmBtn");
+    if (confirmBtn) confirmBtn.disabled = true;
+    try {
       const done = await modalConfirmHandler();
       if (done !== false) closeModal();
+    } finally {
+      modalSubmitting = false;
+      if (confirmBtn) confirmBtn.disabled = false;
+    }
+  }
+  document.getElementById("modalCloseBtn").addEventListener("click", closeModal);
+  document.getElementById("modalCancelBtn").addEventListener("click", closeModal);
+  document.getElementById("modalConfirmBtn").addEventListener("click", submitModal);
+  document.getElementById("modalBody").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.target.tagName === "INPUT" && e.target.id !== "mAppSearch") {
+      e.preventDefault();
+      submitModal();
     }
   });
 
@@ -1504,6 +1694,9 @@
     const hbAge = (typeof d.extHeartbeatAgeSec === "number" && d.extHeartbeatAgeSec >= 0)
       ? `آخر نبض قبل ${d.extHeartbeatAgeSec} ث`
       : "لم يصل نبض من الإضافة بعد";
+    const aliveListText = Array.isArray(d.aliveBrowsers) && d.aliveBrowsers.length
+      ? ` · المتصفحات المتصلة: ${d.aliveBrowsers.join(", ")}`
+      : "";
 
     rowsEl.innerHTML = [
       diagRowHtml("الخدمة الأساسية (QaydService)", "محرك الحماية المركزي", d.serviceRunning ? "ok" : "err", d.serviceRunning ? "يعمل ✓" : "متوقف"),
@@ -1512,7 +1705,7 @@
       diagRowHtml("فلتر الـ DNS (المنفذ 53)", d.dnsProxyRunning ? "يُصفّي IPv4 و IPv6 محلياً" : "قد يكون المنفذ 53 مشغولاً ببرنامج آخر (Docker/VPN/AdGuard)", d.dnsProxyRunning ? "ok" : "err", d.dnsProxyRunning ? "يعمل ✓" : "متعارض"),
       diagRowHtml("الواجهة المحلية للإضافة (48721)", "جسر التواصل مع المتصفح", d.localApiRunning ? "ok" : "err", d.localApiRunning ? "يعمل ✓" : "متوقف"),
       diagRowHtml("ملف مصادقة الإضافة (ext_token.json)", "حماية ضد تزوير نبض الإضافة", d.extTokenPresent ? "ok" : "warn", d.extTokenPresent ? "موجود ✓" : "غير موجود"),
-      diagRowHtml("نبض إضافة المتصفح", hbAge, d.extAlive ? "ok" : (d.enforceExtensionLock ? "err" : "warn"), d.extAlive ? "متصلة ✓" : "غير متصلة"),
+      diagRowHtml("نبض إضافة المتصفح", hbAge + aliveListText, d.extAlive ? "ok" : (d.enforceExtensionLock ? "err" : "warn"), d.extAlive ? "متصلة ✓" : "غير متصلة"),
       diagRowHtml("قاعدة المواقع الإباحية المحلية", `${adultCount.toLocaleString("en-US")} نطاق محظور محلياً`, adultCount >= 500 ? "ok" : "warn", adultCount >= 500 ? "محدّثة ✓" : "أولية"),
       diagRowHtml("شريك الأمان", `الوضع: ${d.accountabilityMode || "email"}`, d.partnerConfigured ? "ok" : "warn", d.partnerConfigured ? "مربوط ✓" : "غير مكتمل"),
       diagRowHtml("رمز الطوارئ الأوفلاين", "مُخزّن كـ Hash مقفول بـ SYSTEM فقط", d.recoveryCodeSet ? "ok" : "warn", d.recoveryCodeSet ? "جاهز ✓" : "غير مُنشأ")
@@ -1588,6 +1781,17 @@
   loadAll();
   setInterval(refreshStatusOnly, 5000);
   setInterval(() => {
+    if (state.status.unlockedTargetMode && state.status.unlockedTargetModeRemainingSec > 0) {
+      state.status.unlockedTargetModeRemainingSec -= 1;
+      const subEl = document.getElementById("modeSwitchBannerSub");
+      if (state.status.unlockedTargetModeRemainingSec <= 0) {
+        state.status.unlockedTargetMode = "";
+        state.selectedPartnerMode = normalizePartnerMode(state.cfg.accountability.mode);
+        render();
+      } else if (subEl) {
+        subEl.textContent = `احفظ إعدادات الطريقة الجديدة خلال ${formatCountdown(state.status.unlockedTargetModeRemainingSec)}، بعدها سيُقفل تلقائياً على الطريقة الجديدة.`;
+      }
+    }
     if (!state.cfg.focusModeForceEnabled) return;
     updateFocusDurationUi();
     const untilEp = parseInt(state.cfg.focusActiveUntilEpoch, 10) || 0;

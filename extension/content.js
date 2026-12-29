@@ -5,6 +5,7 @@
   }
 
   let effectiveKeywords = [];
+  let normalizedKeywords = [];
   let enabled = true;
   let youtubeSafeSearch = true;
   let blockYouTubeShorts = false;
@@ -13,6 +14,34 @@
   let blockWhatsAppChannels = false;
   let blockTelegramSearch = false;
   let scanScheduled = false;
+  let lastBlockReportAt = 0;
+
+  const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
+
+  function normalizeForMatch(text) {
+    if (!text) return "";
+    return String(text)
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[\u0610-\u061A\u0640\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E4\u06E7\u06E8\u06EA-\u06ED\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+      .replace(/[أإآٱ]/g, "ا")
+      .replace(/ى/g, "ي")
+      .replace(/ة/g, "ه")
+      .trim();
+  }
+
+  function rebuildNormalizedKeywords() {
+    normalizedKeywords = [];
+    for (const kw of effectiveKeywords) {
+      const norm = normalizeForMatch(kw);
+      if (!norm) continue;
+      const isShortAscii = /^[a-z0-9]{1,4}$/i.test(norm);
+      const regex = isShortAscii
+        ? new RegExp(`\\b${norm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i")
+        : null;
+      normalizedKeywords.push({ raw: kw, norm, regex });
+    }
+  }
 
   function loadRules() {
     try {
@@ -28,6 +57,7 @@
           blockWhatsAppChannels = !!resp.blockWhatsAppChannels;
           blockTelegramSearch = !!resp.blockTelegramSearch;
           effectiveKeywords = Array.isArray(resp.keywords) ? resp.keywords : [];
+          rebuildNormalizedKeywords();
           scanPageNow();
         }
       );
@@ -35,23 +65,73 @@
   }
 
   function findKeywordMatch(text) {
-    if (!enabled || !text || effectiveKeywords.length === 0) return null;
-    const lower = text.toLowerCase();
-    for (const kw of effectiveKeywords) {
-      if (!kw) continue;
-      // Match whole word for short ASCII terms to reduce accidental substring noise,
-      // or direct substring for multi-word / Arabic terms
-      if (/^[a-z0-9]{1,4}$/i.test(kw)) {
-        const re = new RegExp(`\\b${kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
-        if (re.test(lower)) return kw;
-      } else if (lower.includes(kw)) {
-        return kw;
+    if (!enabled || !text || normalizedKeywords.length === 0) return null;
+    const normText = normalizeForMatch(text);
+    if (!normText) return null;
+    for (const item of normalizedKeywords) {
+      if (item.regex) {
+        if (item.regex.test(normText)) return item.raw;
+      } else if (normText.includes(item.norm)) {
+        return item.raw;
       }
     }
     return null;
   }
 
+  function findKeywordInDocument() {
+    if (!enabled || !document.body || normalizedKeywords.length === 0) return null;
+
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            if (SKIP_TAGS.has(node.tagName)) return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_SKIP;
+          }
+          const val = node.nodeValue;
+          if (!val || !val.trim()) return NodeFilter.FILTER_SKIP;
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      }
+    );
+
+    let chunk = "";
+    let scanned = 0;
+    const MAX_SCAN = 500000;
+    let node;
+    while ((node = walker.nextNode()) && scanned < MAX_SCAN) {
+      const val = node.nodeValue;
+      chunk += " " + val;
+      scanned += val.length;
+      if (chunk.length >= 16000) {
+        const m = findKeywordMatch(chunk);
+        if (m) return m;
+        chunk = chunk.slice(-256);
+      }
+    }
+    if (chunk.length > 0) {
+      const m = findKeywordMatch(chunk);
+      if (m) return m;
+    }
+
+    // Also inspect existing text inside form inputs & textareas
+    const inputs = document.querySelectorAll('input[type="text"], input[type="search"], input:not([type]), textarea');
+    for (const el of inputs) {
+      if (el.value) {
+        const m = findKeywordMatch(el.value);
+        if (m) return m;
+      }
+    }
+
+    return null;
+  }
+
   function triggerBlock(reason, detail) {
+    const now = Date.now();
+    if (now - lastBlockReportAt < 1500) return;
+    lastBlockReportAt = now;
     try {
       chrome.runtime.sendMessage({
         type: "REPORT_DOM_VIOLATION",
@@ -149,8 +229,7 @@
       return;
     }
 
-    const bodyText = document.body ? (document.body.innerText || "").slice(0, 50000) : "";
-    const bodyMatch = findKeywordMatch(bodyText);
+    const bodyMatch = findKeywordInDocument();
     if (bodyMatch) {
       triggerBlock("blocked_keyword_content", bodyMatch);
     }
@@ -162,31 +241,46 @@
     setTimeout(() => {
       scanScheduled = false;
       scanPageNow();
-    }, 350);
+    }, 250);
   }
 
   document.addEventListener("input", (e) => {
     const target = e.target;
-    if (!target || typeof target.value !== "string") return;
+    if (!target) return;
+    const hasValueProp = typeof target.value === "string";
+    const rawVal = hasValueProp
+      ? target.value
+      : (target.isContentEditable ? (target.innerText || target.textContent || "") : "");
+    if (!rawVal) return;
 
     const host = window.location.hostname.toLowerCase();
     if (blockTelegramSearch && host.includes("web.telegram.org")) {
-      const ph = ((target.getAttribute("placeholder") || "") + " " + (target.getAttribute("aria-label") || "")).toLowerCase();
-      if (target.classList.contains("input-search-input") || ph.includes("search") || ph.includes("بحث")) {
-        if (target.value.trim().length > 0) {
-          target.value = "";
+      const ph = ((target.getAttribute && target.getAttribute("placeholder") || "") + " " +
+                  (target.getAttribute && target.getAttribute("aria-label") || "")).toLowerCase();
+      if ((target.classList && target.classList.contains("input-search-input")) ||
+          ph.includes("search") || ph.includes("بحث")) {
+        if (rawVal.trim().length > 0) {
+          if (hasValueProp) target.value = "";
           triggerBlock("blocked_telegram_search", "Telegram Web Search");
           return;
         }
       }
     }
 
-    const match = findKeywordMatch(target.value);
+    const match = findKeywordMatch(rawVal);
     if (match) {
-      target.value = "";
+      if (hasValueProp) target.value = "";
       triggerBlock("blocked_keyword_input", match);
     }
   }, true);
+
+  try {
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg && msg.type === "RULES_UPDATED") {
+        loadRules();
+      }
+    });
+  } catch {}
 
   const observer = new MutationObserver(() => {
     scheduleScan();
@@ -197,7 +291,9 @@
   }
 
   loadRules();
-  setInterval(loadRules, 8000);
+  setInterval(loadRules, 3000);
+  document.addEventListener("DOMContentLoaded", scanPageNow);
+  window.addEventListener("load", scanPageNow);
   // Detect SPA pushState / tab switches (e.g. Google Search tabs without full reload)
   let lastSeenHref = window.location.href;
   setInterval(() => {

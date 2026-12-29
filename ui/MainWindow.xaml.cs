@@ -338,6 +338,13 @@ public partial class MainWindow : Window
                     return;
                 }
 
+                case "snapshot_baseline_apps":
+                {
+                    var exes = await Task.Run(ScanBaselineApps);
+                    PostReply(reqId, new { ok = true, apps = exes });
+                    return;
+                }
+
                 case "pipe":
                 {
                     if (!root.TryGetProperty("data", out var dataEl))
@@ -444,6 +451,221 @@ public partial class MainWindow : Window
     {
         string[] skip = ["unins", "setup", "install", "update", "crash", "helper", "redist", "vc_", "uninstall", "dxweb", "elevate"];
         return skip.Any(s => exeLower.Contains(s, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // Excludes ONLY generic installer/updater names so downloaded installers can never piggyback on approvedApps,
+    // while KEEPING legitimate app helpers/subprocesses like steamwebhelper.exe, crashpad_handler.exe, etc.
+    private static bool IsGenericInstallerExe(string exeLower)
+    {
+        string[] exact =
+        [
+            "setup.exe", "install.exe", "installer.exe", "webinstaller.exe",
+            "update.exe", "updater.exe", "uninstall.exe", "downloader.exe",
+            "bootstrapper.exe", "dxsetup.exe", "dxwebsetup.exe",
+            "vc_redist.x64.exe", "vc_redist.x86.exe"
+        ];
+        if (exact.Contains(exeLower, StringComparer.OrdinalIgnoreCase)) return true;
+        if (exeLower.StartsWith("unins", StringComparison.OrdinalIgnoreCase) && exeLower.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            string mid = exeLower[5..^4];
+            if (mid.Length == 0 || mid.All(char.IsDigit)) return true;
+        }
+        if (exeLower.EndsWith("setup.exe", StringComparison.OrdinalIgnoreCase) ||
+            exeLower.EndsWith("installer.exe", StringComparison.OrdinalIgnoreCase) ||
+            exeLower.EndsWith("uninstall.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsSafeAppDirectory(string? dirPath)
+    {
+        if (string.IsNullOrWhiteSpace(dirPath)) return false;
+        try
+        {
+            string norm = Path.GetFullPath(dirPath.Trim().Trim('"')).TrimEnd('\\', '/');
+            if (norm.Length <= 3 || !Directory.Exists(norm)) return false;
+            string lower = norm.ToLowerInvariant();
+            if (lower.StartsWith(@"c:\windows")) return false;
+
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\', '/').ToLowerInvariant();
+            string[] broadRoots =
+            [
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\', '/').ToLowerInvariant(),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86).TrimEnd('\\', '/').ToLowerInvariant(),
+                @"c:\program files",
+                @"c:\program files (x86)",
+                @"c:\program files\windowsapps",
+                @"c:\users",
+                userProfile,
+                Path.Combine(userProfile, "desktop"),
+                Path.Combine(userProfile, "downloads"),
+                Path.Combine(userProfile, "documents"),
+                Path.Combine(userProfile, "pictures"),
+                Path.Combine(userProfile, "videos"),
+                Path.Combine(userProfile, "music"),
+                Path.Combine(userProfile, "appdata"),
+                Path.Combine(userProfile, @"appdata\local"),
+                Path.Combine(userProfile, @"appdata\local\programs"),
+                Path.Combine(userProfile, @"appdata\local\temp"),
+                Path.Combine(userProfile, @"appdata\roaming"),
+                @"c:\programdata"
+            ];
+            if (broadRoots.Contains(lower)) return false;
+            // Never sweep user Downloads/Temp/Desktop directly
+            if (lower.StartsWith(Path.Combine(userProfile, "downloads") + "\\") ||
+                lower.StartsWith(Path.Combine(userProfile, @"appdata\local\temp") + "\\"))
+            {
+                return false;
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static List<string> ScanBaselineApps()
+    {
+        const int MaxTotalExes = 4000;
+        const int MaxExesPerDir = 400;
+        const int MaxDepth = 4;
+
+        var approved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dirsToScan = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddExe(string? exePath, bool enqueueDir)
+        {
+            if (approved.Count >= MaxTotalExes || string.IsNullOrWhiteSpace(exePath)) return;
+            string cleaned = exePath.Trim().Trim('"');
+            int comma = cleaned.IndexOf(',');
+            if (comma > 0) cleaned = cleaned[..comma].Trim().Trim('"');
+            if (!cleaned.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return;
+
+            string exe = Path.GetFileName(cleaned);
+            string exeLower = exe.ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(exe) || IsGenericInstallerExe(exeLower)) return;
+            approved.Add(exeLower);
+
+            if (enqueueDir)
+            {
+                try
+                {
+                    string? parent = Path.GetDirectoryName(cleaned);
+                    if (IsSafeAppDirectory(parent)) dirsToScan.Add(parent!);
+                }
+                catch { }
+            }
+        }
+
+        // 1. All currently running processes (no helper filter!)
+        foreach (var proc in Process.GetProcesses())
+        {
+            try
+            {
+                string? path = proc.MainModule?.FileName;
+                if (!string.IsNullOrWhiteSpace(path) &&
+                    !path.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
+                {
+                    TryAddExe(path, enqueueDir: false);
+                }
+            }
+            catch { }
+        }
+
+        // 2. Start Menu shortcuts + their safe parent directories
+        string[] menuDirs =
+        [
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs)
+        ];
+        try
+        {
+            var shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType is not null)
+            {
+                dynamic shell = Activator.CreateInstance(shellType)!;
+                foreach (string dir in menuDirs)
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (string lnk in Directory.EnumerateFiles(dir, "*.lnk", SearchOption.AllDirectories))
+                    {
+                        try
+                        {
+                            dynamic sc = shell.CreateShortcut(lnk);
+                            string target = (string?)sc.TargetPath ?? "";
+                            TryAddExe(target, enqueueDir: true);
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        // 3. Uninstall Registry DisplayIcon & InstallLocation
+        (RegistryKey root, string sub)[] hives =
+        [
+            (Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.CurrentUser,  @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")
+        ];
+        foreach (var (root, sub) in hives)
+        {
+            try
+            {
+                using var baseKey = root.OpenSubKey(sub);
+                if (baseKey is null) continue;
+                foreach (string name in baseKey.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using var appKey = baseKey.OpenSubKey(name);
+                        if (appKey is null) continue;
+                        string? icon = appKey.GetValue("DisplayIcon") as string;
+                        string? installLoc = appKey.GetValue("InstallLocation") as string;
+                        TryAddExe(icon, enqueueDir: true);
+                        if (IsSafeAppDirectory(installLoc)) dirsToScan.Add(installLoc!.Trim().Trim('"'));
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // 4. Enumerate existing .exe files inside safe installed-app folders (catches steamwebhelper.exe, etc.)
+        foreach (string rootDir in dirsToScan)
+        {
+            if (approved.Count >= MaxTotalExes) break;
+            int foundInDir = 0;
+            var queue = new Queue<(string path, int depth)>();
+            queue.Enqueue((rootDir, 0));
+            while (queue.Count > 0 && foundInDir < MaxExesPerDir && approved.Count < MaxTotalExes)
+            {
+                var (cur, depth) = queue.Dequeue();
+                try
+                {
+                    foreach (string f in Directory.EnumerateFiles(cur, "*.exe"))
+                    {
+                        TryAddExe(f, enqueueDir: false);
+                        foundInDir++;
+                        if (foundInDir >= MaxExesPerDir || approved.Count >= MaxTotalExes) break;
+                    }
+                    if (depth < MaxDepth && foundInDir < MaxExesPerDir)
+                    {
+                        foreach (string subDir in Directory.EnumerateDirectories(cur))
+                        {
+                            queue.Enqueue((subDir, depth + 1));
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        return approved.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     private static List<InstalledAppEntry> ScanInstalledApps()

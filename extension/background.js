@@ -23,6 +23,40 @@ let cachedRules = {
 };
 
 let extAuthToken = "";
+let cachedBrowserKey = "";
+
+async function detectBrowserKey() {
+  if (cachedBrowserKey) return cachedBrowserKey;
+  try {
+    if (navigator.brave && typeof navigator.brave.isBrave === "function") {
+      if (await navigator.brave.isBrave()) {
+        cachedBrowserKey = "brave";
+        return cachedBrowserKey;
+      }
+    }
+  } catch {}
+  const ua = (navigator.userAgent || "").toLowerCase();
+  if (ua.includes("edg/")) cachedBrowserKey = "edge";
+  else if (ua.includes("opr/") || ua.includes("opera")) cachedBrowserKey = "opera";
+  else if (ua.includes("vivaldi/")) cachedBrowserKey = "vivaldi";
+  else if (ua.includes("firefox/")) cachedBrowserKey = "firefox";
+  else if (ua.includes("chrome/")) cachedBrowserKey = "chrome";
+  else cachedBrowserKey = "other";
+  return cachedBrowserKey;
+}
+
+async function buildExtHeaders(extra = {}) {
+  const tok = await loadAuthToken();
+  const browser = await detectBrowserKey();
+  const headers = {
+    ...extra,
+    "X-Qayd-Browser": browser,
+    "X-Qayd-Ext-Id": (chrome.runtime && chrome.runtime.id) ? chrome.runtime.id : ""
+  };
+  if (tok) headers["X-Qayd-Token"] = tok;
+  return { headers, browser };
+}
+
 async function loadAuthToken() {
   if (extAuthToken) return extAuthToken;
   try {
@@ -35,11 +69,47 @@ async function loadAuthToken() {
   return extAuthToken;
 }
 
+let lastRulesSignature = "";
+
+function normalizeForMatch(text) {
+  if (!text) return "";
+  return String(text)
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\u0610-\u061A\u0640\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E4\u06E7\u06E8\u06EA-\u06ED\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    .replace(/[أإآٱ]/g, "ا")
+    .replace(/ى/g, "ي")
+    .replace(/ة/g, "ه")
+    .trim();
+}
+
+function safeDecodeUrl(urlStr) {
+  let s = String(urlStr || "");
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    s = s.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try { return decodeURIComponent(seq); } catch { return seq; }
+    });
+  }
+  return s.replace(/\+/g, " ");
+}
+
+async function notifyTabsRulesUpdated() {
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (tab && tab.id) {
+        chrome.tabs.sendMessage(tab.id, { type: "RULES_UPDATED" }).catch(() => {});
+      }
+    }
+  } catch {}
+}
+
 async function syncRulesFromService() {
   try {
-    const tok = await loadAuthToken();
-    const headers = tok ? { "X-Qayd-Token": tok } : {};
-    const resp = await fetch(`${LOCAL_API}/api/v1/extension/rules?hb=1`, {
+    const { headers, browser } = await buildExtHeaders();
+    const resp = await fetch(`${LOCAL_API}/api/v1/extension/rules?hb=1&browser=${encodeURIComponent(browser)}`, {
       method: "GET",
       headers,
       cache: "no-store"
@@ -49,6 +119,16 @@ async function syncRulesFromService() {
     if (data && typeof data === "object") {
       cachedRules = { ...cachedRules, ...data };
       await chrome.storage.local.set({ qaydRules: cachedRules });
+      const sig = JSON.stringify({
+        e: cachedRules.enabled,
+        k: cachedRules.globalKeywords,
+        d: cachedRules.domainExceptions
+      });
+      if (sig !== lastRulesSignature) {
+        const hadPrev = lastRulesSignature !== "";
+        lastRulesSignature = sig;
+        if (hadPrev) notifyTabsRulesUpdated();
+      }
     }
   } catch (_) {
     // Keep last known cached rules if service restarts briefly
@@ -75,7 +155,9 @@ function hostMatches(host, pattern) {
 }
 
 function getEffectiveKeywordsForHost(host) {
-  const globals = (cachedRules.globalKeywords || []).map(k => k.toLowerCase());
+  const globals = (cachedRules.globalKeywords || [])
+    .map(k => String(k || "").trim())
+    .filter(Boolean);
   const exceptions = cachedRules.domainExceptions || [];
 
   let exemptAll = false;
@@ -89,14 +171,18 @@ function getEffectiveKeywordsForHost(host) {
       }
       if (Array.isArray(ex.keywords)) {
         for (const kw of ex.keywords) {
-          exemptedSet.add(kw.toLowerCase());
+          const nk = normalizeForMatch(kw);
+          if (nk) exemptedSet.add(nk);
         }
       }
     }
   }
 
   if (exemptAll) return [];
-  return globals.filter(k => !exemptedSet.has(k));
+  return globals.filter(k => {
+    const nk = normalizeForMatch(k);
+    return nk && !exemptedSet.has(nk);
+  });
 }
 
 function checkUrlViolation(urlStr) {
@@ -166,14 +252,12 @@ function checkUrlViolation(urlStr) {
   }
 
   // 2. Check decoded URL + search parameters against effective keywords
-  let decoded = urlStr.toLowerCase();
-  try {
-    decoded = decodeURIComponent(urlStr).toLowerCase();
-  } catch {}
+  const decodedNorm = normalizeForMatch(safeDecodeUrl(urlStr));
 
   const effectiveKeywords = getEffectiveKeywordsForHost(host);
   for (const kw of effectiveKeywords) {
-    if (kw && decoded.includes(kw)) {
+    const kwNorm = normalizeForMatch(kw);
+    if (kwNorm && decodedNorm.includes(kwNorm)) {
       return { reason: "blocked_keyword_url", detail: kw };
     }
   }
@@ -184,9 +268,7 @@ function checkUrlViolation(urlStr) {
 async function blockTab(tabId, reason, detail, originalUrl) {
   // Always notify local service for event log
   try {
-    const tok = await loadAuthToken();
-    const headers = { "Content-Type": "application/json" };
-    if (tok) headers["X-Qayd-Token"] = tok;
+    const { headers } = await buildExtHeaders({ "Content-Type": "application/json" });
     await fetch(`${LOCAL_API}/api/v1/extension/event`, {
       method: "POST",
       headers,
@@ -233,10 +315,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
   if (changeInfo.title && targetUrl) {
     const host = normalizeHost(targetUrl);
-    const titleLower = changeInfo.title.toLowerCase();
+    const titleNorm = normalizeForMatch(changeInfo.title);
     const effectiveKeywords = getEffectiveKeywordsForHost(host);
     for (const kw of effectiveKeywords) {
-      if (kw && titleLower.includes(kw)) {
+      const kwNorm = normalizeForMatch(kw);
+      if (kwNorm && titleNorm.includes(kwNorm)) {
         await blockTab(tabId, "blocked_keyword_title", kw, targetUrl);
         return;
       }
@@ -272,17 +355,16 @@ setInterval(syncRulesFromService, SYNC_INTERVAL_MS);
 // Also ping heartbeat on startup, alarms (survives MV3 worker sleep), and tab activity
 async function sendHeartbeat() {
   try {
-    const tok = await loadAuthToken();
-    const headers = tok ? { "X-Qayd-Token": tok } : {};
-    const resp = await fetch(`${LOCAL_API}/api/v1/extension/heartbeat`, { method: "POST", headers, cache: "no-store" });
+    const { headers, browser } = await buildExtHeaders();
+    const resp = await fetch(`${LOCAL_API}/api/v1/extension/heartbeat?browser=${encodeURIComponent(browser)}`, { method: "POST", headers, cache: "no-store" });
     if (resp.status === 403) {
       // Token may have been regenerated on update/reinstall — reload ext_token.json once!
       extAuthToken = "";
-      const fresh = await loadAuthToken();
-      if (fresh) {
-        await fetch(`${LOCAL_API}/api/v1/extension/heartbeat`, {
+      const fresh = await buildExtHeaders();
+      if (fresh.headers["X-Qayd-Token"]) {
+        await fetch(`${LOCAL_API}/api/v1/extension/heartbeat?browser=${encodeURIComponent(fresh.browser)}`, {
           method: "POST",
-          headers: { "X-Qayd-Token": fresh },
+          headers: fresh.headers,
           cache: "no-store"
         });
       }

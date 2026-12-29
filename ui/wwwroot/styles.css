@@ -1161,6 +1161,15 @@ html[data-theme="light"] .shield-ring svg { color: #065f46; }
   box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35), var(--glass-shadow);
   background: linear-gradient(145deg, rgba(56, 189, 248, 0.20), rgba(16, 185, 129, 0.12));
 }
+.choice-card.locked-choice {
+  opacity: 0.68;
+}
+.choice-card.locked-choice:hover {
+  opacity: 0.92;
+}
+.choice-card.active-locked-choice {
+  border-color: rgba(16, 185, 129, 0.55);
+}
 .choice-badge {
   position: absolute;
   top: 14px; left: 14px;
@@ -1171,6 +1180,27 @@ html[data-theme="light"] .shield-ring svg { color: #065f46; }
   background: linear-gradient(135deg, #10b981, #0ea5e9);
   color: #fff;
 }
+.choice-badge.locked {
+  background: rgba(100, 116, 139, 0.24);
+  color: var(--text-secondary);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+}
+.choice-badge.unlocked-target {
+  background: linear-gradient(135deg, #f59e0b, #0ea5e9);
+  color: #fff;
+}
+.mode-switch-banner {
+  margin-bottom: 14px;
+  padding: 13px 18px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.18), rgba(14, 165, 233, 0.14));
+  border-color: rgba(16, 185, 129, 0.45);
+}
+.mode-switch-banner strong { display: block; font-size: 14px; margin-bottom: 2px; }
 .choice-icon {
   width: 48px; height: 48px;
   border-radius: 16px;

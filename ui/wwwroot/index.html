@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>قَيد — Qayd</title>
-  <link rel="stylesheet" href="styles.css?v=13" />
+  <link rel="stylesheet" href="styles.css?v=14" />
 </head>
 <body>
   <!-- Optical Liquid Glass SVG Refraction Filter -->
@@ -255,7 +255,7 @@
                   إضافة المتصفح
                   <span class="ext-status-pill" id="extStatusPill">غير متصلة</span>
                 </strong>
-                <span>يعطيك مهلة دقيقتين تلقائياً لإعادة التركيب دون إغلاق المتصفح — Chrome · Edge · Brave · Opera · Vivaldi</span>
+                <span>مهلة دقيقتين لإعادة التركيب (صفحة الإضافات والصفحة الرئيسية فقط) — Chrome · Edge · Brave · Opera · Vivaldi</span>
               </div>
               <div class="browser-link-btns">
                 <button type="button" class="pill-btn primary sm" data-ext-browser="chrome">Chrome</button>
@@ -464,7 +464,7 @@
         <!-- 3 Simple Mode Choice Cards (Email default first!) -->
         <div class="choice-grid" id="partnerModeCards">
           <button class="glass-card choice-card interactive-glass" data-mode="email">
-            <div class="choice-badge recommended">الافتراضي</div>
+            <div class="choice-badge recommended" id="badgeModeEmail">الافتراضي</div>
             <div class="choice-icon violet">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
             </div>
@@ -473,6 +473,7 @@
           </button>
 
           <button class="glass-card choice-card interactive-glass" data-mode="partner_pin">
+            <div class="choice-badge hidden" id="badgeModePin"></div>
             <div class="choice-icon teal">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             </div>
@@ -481,12 +482,22 @@
           </button>
 
           <button class="glass-card choice-card interactive-glass" data-mode="time_delay">
+            <div class="choice-badge hidden" id="badgeModeDelay"></div>
             <div class="choice-icon blue">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
             </div>
             <h3>مؤقت تهدئة</h3>
             <p>إذا لم يكن لديك شريك: أي محاولة لتعطيل الحماية تنتظر مهلة تختارها (مثلاً 24 ساعة).</p>
           </button>
+        </div>
+
+        <!-- Authorized Mode Switch Banner (shown ONLY after passing current method!) -->
+        <div class="glass-card mode-switch-banner hidden" id="modeSwitchBanner">
+          <div>
+            <strong id="modeSwitchBannerTitle">تم التحقق من طريقة الأمان الحالية ✓</strong>
+            <span class="muted-small" id="modeSwitchBannerSub">اضبط إعدادات الطريقة الجديدة واحفظها قبل انتهاء المهلة.</span>
+          </div>
+          <button type="button" class="pill-btn soft sm" id="cancelModeSwitchBtn">إلغاء الانتقال</button>
         </div>
 
         <!-- Mode-specific simple config panel -->
@@ -720,6 +731,6 @@
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="app.js?v=16"></script>
+  <script src="app.js?v=19"></script>
 </body>
 </html>

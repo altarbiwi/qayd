@@ -24,6 +24,17 @@ int main() {
     assert(FindKeywordViolation("mansfwx", "chrome.exe", "example.com", cfg).empty());
     assert(FindKeywordViolation("this is nsfw content", "chrome.exe", "example.com", cfg) == "nsfw");
 
+    // Arabic substring, diacritics, tatweel, Alef/Ya/Ta-Marbuta normalization & URL percent-decoding
+    cfg.globalKeywords.push_back("كوكو");
+    assert(FindKeywordViolation("بكوكو", "chrome.exe", "google.com", cfg) == "كوكو");
+    assert(FindKeywordViolation("بـكُـوكُـو في الصفحة", "chrome.exe", "example.com", cfg) == "كوكو");
+    assert(FindKeywordViolation(PercentDecodeUrl("https://www.google.com/search?q=%D8%A8%D9%83%D9%88%D9%83%D9%88"), "chrome.exe", "google.com", cfg) == "كوكو");
+    assert(PercentDecodeUrl("100%+قيد") == "100% قيد");
+    cfg.globalKeywords.push_back("مدرسة");
+    assert(FindKeywordViolation("بمدرسه", "chrome.exe", "example.com", cfg) == "مدرسة");
+    cfg.globalKeywords.pop_back();
+    cfg.globalKeywords.pop_back();
+
     // Per-domain exception (specific keyword)
     cfg.domainExceptions.push_back({ "stackoverflow.com", ExceptionMode::ExemptSpecificKeywords, { "badword" } });
     assert(FindKeywordViolation("how to filter badword in regex", "chrome.exe", "stackoverflow.com", cfg).empty());
