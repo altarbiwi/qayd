@@ -515,6 +515,65 @@ bool EnforceRunningProcesses(const qayd::model::ShieldConfig& cfg,
     return extQueryOk;
 }
 
+bool IsSafeInternalBrowserUrl(const std::string& rawUrl) {
+    std::string lower = qayd::model::ToLowerAscii(qayd::model::TrimUtf8(rawUrl));
+    if (lower.empty()) return false;
+    static const char* const kPrefixes[] = {
+        "chrome://newtab", "chrome://new-tab-page", "chrome://extensions",
+        "chrome://settings", "chrome://downloads", "chrome://bookmarks",
+        "chrome://apps", "chrome://whats-new", "chrome://flags",
+        "chrome-untrusted://new-tab-page",
+        "edge://newtab", "edge://extensions", "edge://settings", "edge://downloads",
+        "brave://newtab", "brave://extensions", "brave://settings", "brave://downloads",
+        "opera://startpage", "opera://extensions", "opera://settings",
+        "vivaldi://newtab", "vivaldi://startpage", "vivaldi://extensions", "vivaldi://settings",
+        "about:newtab", "about:home", "about:blank", "about:addons", "about:preferences"
+    };
+    for (const char* p : kPrefixes) {
+        if (lower.rfind(p, 0) == 0) return true;
+    }
+    if (lower.find("extension://") != std::string::npos &&
+        lower.find("blocked.html") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+bool IsSafeInternalBrowserPage(const std::string& titleUtf8,
+                               const std::vector<std::string>& editValues,
+                               const std::string& detectedDomain) {
+    // Never treat a page with an actual web domain or http(s) URL as internal
+    if (!detectedDomain.empty()) return false;
+    bool sawHttpUrl = false;
+    bool sawSafeInternalUrl = false;
+    for (const auto& rawVal : editValues) {
+        std::string val = qayd::model::TrimUtf8(rawVal);
+        if (val.empty()) continue;
+        std::string lower = qayd::model::ToLowerAscii(val);
+        if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0) {
+            sawHttpUrl = true;
+            break;
+        }
+        if (IsSafeInternalBrowserUrl(lower)) {
+            sawSafeInternalUrl = true;
+        }
+    }
+    if (sawHttpUrl) return false;
+    if (sawSafeInternalUrl) return true;
+
+    // Fallback when browser hides the URL (e.g. empty address bar on New Tab / Extensions)
+    std::string titleLower = qayd::model::ToLowerAscii(titleUtf8);
+    return titleLower.find("new tab") != std::string::npos ||
+           titleUtf8.find("علامة تبويب جديدة") != std::string::npos ||
+           titleUtf8.find("تبويب جديد") != std::string::npos ||
+           titleUtf8.find("صفحة جديدة") != std::string::npos ||
+           titleLower.find("start page") != std::string::npos ||
+           titleLower.find("speed dial") != std::string::npos ||
+           titleLower.find("extensions") != std::string::npos ||
+           titleUtf8.find("الإضافات") != std::string::npos ||
+           titleUtf8.find("الملحقات") != std::string::npos;
+}
+
 std::string CollectDocumentText(IUIAutomation* uia, IUIAutomationElement* rootElem, int maxChars = 80000) {
     if (!uia || !rootElem) return "";
     std::string result;
@@ -533,6 +592,29 @@ std::string CollectDocumentText(IUIAutomation* uia, IUIAutomationElement* rootEl
             for (int i = 0; i < std::min(len, 10) && static_cast<int>(result.size()) < maxChars; ++i) {
                 IUIAutomationElement* doc = nullptr;
                 if (SUCCEEDED(docs->GetElement(i, &doc)) && doc) {
+                    // Skip offscreen/hidden documents (e.g. preloaded/inactive tabs)
+                    BOOL isOff = FALSE;
+                    if (SUCCEEDED(doc->get_CurrentIsOffscreen(&isOff)) && isOff) {
+                        doc->Release();
+                        continue;
+                    }
+                    // Skip browser internal safe documents (New Tab, synced tabs card, Extensions, Settings, etc.)
+                    IUIAutomationValuePattern* docVal = nullptr;
+                    if (SUCCEEDED(doc->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&docVal))) && docVal) {
+                        BSTR urlBstr = nullptr;
+                        bool skipDoc = false;
+                        if (SUCCEEDED(docVal->get_CurrentValue(&urlBstr)) && urlBstr) {
+                            std::string docUrl = WideToUtf8(urlBstr);
+                            SysFreeString(urlBstr);
+                            if (IsSafeInternalBrowserUrl(docUrl)) skipDoc = true;
+                        }
+                        docVal->Release();
+                        if (skipDoc) {
+                            doc->Release();
+                            continue;
+                        }
+                    }
+
                     IUIAutomationTextPattern* tp = nullptr;
                     if (SUCCEEDED(doc->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&tp))) && tp) {
                         IUIAutomationTextRange* range = nullptr;
@@ -556,7 +638,7 @@ std::string CollectDocumentText(IUIAutomation* uia, IUIAutomationElement* rootEl
         docCond->Release();
     }
 
-    // 2. Fallback: scan UIA_TextControlTypeId nodes if Document TextPattern returned nothing
+    // 2. Fallback: scan visible UIA_TextControlTypeId nodes if Document TextPattern returned nothing
     if (result.empty()) {
         VARIANT varText;
         VariantInit(&varText);
@@ -571,6 +653,11 @@ std::string CollectDocumentText(IUIAutomation* uia, IUIAutomationElement* rootEl
                 for (int i = 0; i < std::min(len, 250) && static_cast<int>(result.size()) < maxChars; ++i) {
                     IUIAutomationElement* te = nullptr;
                     if (SUCCEEDED(texts->GetElement(i, &te)) && te) {
+                        BOOL isOff = FALSE;
+                        if (SUCCEEDED(te->get_CurrentIsOffscreen(&isOff)) && isOff) {
+                            te->Release();
+                            continue;
+                        }
                         BSTR nm = nullptr;
                         if (SUCCEEDED(te->get_CurrentName(&nm)) && nm) {
                             if (!result.empty()) result += "\n";
@@ -677,6 +764,9 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
     // 3. UIA tree inspection for Address Bar URL + Focused/Visible text + Browser Page Content
     std::string detectedDomain;
     std::string collectedText = titleUtf8;
+    std::string titleText = titleUtf8;
+    std::string focusText;
+    std::string editText;
     std::vector<std::string> editValues;
     bool isQaydBlockPage = isBrowser && (
         titleUtf8.find("وقفة هادئة — قَيد") != std::string::npos ||
@@ -695,7 +785,9 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
         if (SUCCEEDED(uia->GetFocusedElement(&focusedElem)) && focusedElem) {
             BSTR nameBstr = nullptr;
             if (SUCCEEDED(focusedElem->get_CurrentName(&nameBstr)) && nameBstr) {
-                collectedText += "\n" + WideToUtf8(nameBstr);
+                std::string nm = WideToUtf8(nameBstr);
+                collectedText += "\n" + nm;
+                focusText += "\n" + nm;
                 SysFreeString(nameBstr);
             }
             IUIAutomationValuePattern* valPat = nullptr;
@@ -705,7 +797,11 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
                     std::string valUtf8 = WideToUtf8(valBstr);
                     std::string valDecoded = qayd::model::PercentDecodeUrl(valUtf8);
                     collectedText += "\n" + valUtf8;
-                    if (valDecoded != valUtf8) collectedText += "\n" + valDecoded;
+                    focusText += "\n" + valUtf8;
+                    if (valDecoded != valUtf8) {
+                        collectedText += "\n" + valDecoded;
+                        focusText += "\n" + valDecoded;
+                    }
                     if (detectedDomain.empty()) detectedDomain = ExtractDomainFromUrlLikeText(valUtf8);
                     SysFreeString(valBstr);
                 }
@@ -714,7 +810,7 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
             focusedElem->Release();
         }
 
-        // If browser, look for Edit controls (address bar) to extract current domain & full URL
+        // If browser, look for visible Edit controls (address bar) to extract current domain & full URL
         if (isBrowser) {
             VARIANT varEdit;
             VariantInit(&varEdit);
@@ -729,6 +825,11 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
                     for (int i = 0; i < std::min(len, 40); ++i) {
                         IUIAutomationElement* ed = nullptr;
                         if (SUCCEEDED(edits->GetElement(i, &ed)) && ed) {
+                            BOOL isOff = FALSE;
+                            if (SUCCEEDED(ed->get_CurrentIsOffscreen(&isOff)) && isOff) {
+                                ed->Release();
+                                continue;
+                            }
                             IUIAutomationValuePattern* vp = nullptr;
                             if (SUCCEEDED(ed->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&vp))) && vp) {
                                 BSTR vb = nullptr;
@@ -744,7 +845,11 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
                                     editValues.push_back(u);
                                     std::string uDecoded = qayd::model::PercentDecodeUrl(u);
                                     collectedText += "\n" + u;
-                                    if (uDecoded != u) collectedText += "\n" + uDecoded;
+                                    editText += "\n" + u;
+                                    if (uDecoded != u) {
+                                        collectedText += "\n" + uDecoded;
+                                        editText += "\n" + uDecoded;
+                                    }
                                     SysFreeString(vb);
                                 }
                                 vp->Release();
@@ -757,7 +862,10 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
                 cond->Release();
             }
 
-            if (!isQaydBlockPage && !cfg.globalKeywords.empty() &&
+            // Do NOT scan page body on safe browser internal pages (e.g. New Tab / Continue with these tabs / Extensions)
+            // Typing a blocked word into the New Tab search box is still blocked immediately via focusText/editText!
+            bool isSafeInternal = IsSafeInternalBrowserPage(titleUtf8, editValues, detectedDomain);
+            if (!isQaydBlockPage && !isSafeInternal && !cfg.globalKeywords.empty() &&
                 !qayd::model::IsKeywordScanningExempted(procName, detectedDomain, cfg)) {
                 auto now = std::chrono::steady_clock::now();
                 if (hwnd != s_lastDocHwnd || titleUtf8 != s_lastDocTitle ||
@@ -910,21 +1018,32 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
         }
     }
 
-    // 5. Evaluate Scoped Keywords on title, focus, and address bar (respects Per-App and Per-Domain exceptions!)
-    std::string violation = qayd::model::FindKeywordViolation(
-        collectedText, procName, detectedDomain, cfg);
+    // 5. Evaluate Scoped Keywords per source so the block screen clearly shows WHERE it matched!
+    std::string violationSource;
+    std::string violation = qayd::model::FindKeywordViolation(titleText, procName, detectedDomain, cfg);
+    if (!violation.empty()) violationSource = "عنوان النافذة";
+    if (violation.empty()) {
+        violation = qayd::model::FindKeywordViolation(focusText, procName, detectedDomain, cfg);
+        if (!violation.empty()) violationSource = "حقل الإدخال النشط";
+    }
+    if (violation.empty()) {
+        violation = qayd::model::FindKeywordViolation(editText, procName, detectedDomain, cfg);
+        if (!violation.empty()) violationSource = "شريط العنوان";
+    }
     if (violation.empty() && shouldScanDocument && rootElem) {
-        // 5b. Scan full browser page content (catches blocked words already present on the page!)
+        // 5b. Scan visible browser page content (catches blocked words already present on real web pages!)
         std::string docText = CollectDocumentText(uia, rootElem, 80000);
         if (!docText.empty()) {
             violation = qayd::model::FindKeywordViolation(docText, procName, detectedDomain, cfg);
+            if (!violation.empty()) violationSource = "محتوى الصفحة";
         }
     }
     releaseRoot();
 
     if (!violation.empty()) {
         CloseBrowserTabOrMinimizeWindow(hwnd, IsKnownBrowserExe(procLower));
-        ShowBlockOverlay("كلمة مفتاحية محظورة", violation + " (" + procName + ")", cfg);
+        std::string detail = violation + " (" + procName + (violationSource.empty() ? "" : " — " + violationSource) + ")";
+        ShowBlockOverlay("كلمة مفتاحية محظورة", detail, cfg);
     }
 }
 

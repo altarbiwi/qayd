@@ -26,7 +26,7 @@
     updateInfo: null,
     updatePollingTimer: null,
     status: {
-      appVersion: "2.9.0",
+      appVersion: "2.9.1",
       protectionEnabled: true,
       dnsProxyRunning: false,
       extensionAlive: false,
